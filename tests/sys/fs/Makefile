@@ -14,7 +14,12 @@ TESTS_SUBDIRS+=		fdescfs
 .if ${COMPILER_FEATURES:Mc++14} && ${MK_GOOGLETEST} != "no"
 TESTS_SUBDIRS+=		fusefs
 .endif
+<<<<<<< HEAD
 TESTS_SUBDIRS+=		msdosfs
+=======
+TESTS_SUBDIRS+=		doorfs
+TESTS_SUBDIRS+=		namefs
+>>>>>>> 1e61dcd68e3b (Doors IPC support)
 TESTS_SUBDIRS+=		pjdfstest
 TESTS_SUBDIRS+=		tarfs
 TESTS_SUBDIRS+=		tmpfs
