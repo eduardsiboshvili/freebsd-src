@@ -90,10 +90,7 @@ struct unionfs_node {
 						/* unionfs status head */
 	LIST_HEAD(unionfs_node_hashhead, unionfs_node) *un_hashtbl;
 						/* dir vnode hash table */
-	union {
-		LIST_ENTRY(unionfs_node) un_hash; /* hash list entry */
-		STAILQ_ENTRY(unionfs_node) un_rele; /* deferred release list */
-	};
+	LIST_ENTRY(unionfs_node) un_hash; /* per-parent vnode cache */
 
 	char           *un_path;		/* path */
 	int		un_pathlen;		/* strlen of path */
@@ -106,8 +103,25 @@ struct unionfs_node {
 	#define UNIONFS_OPENEXTU		0x02	/* openextattr (upper) */
 	#define UNIONFS_COPY_IN_PROGRESS	0x04	/* copy/dir shadow in progres */
 	#define UNIONFS_LOOKUP_IN_PROGRESS	0x08
+	#define UNIONFS_OPEN_IN_PROGRESS		0x10
+	#define UNIONFS_EXTATTR_IN_PROGRESS	0x20
+	uint64_t	un_generation;		/* directory copy-up publication */
+	unsigned int	un_forward;		/* backing VOPs in flight */
 	unsigned int	un_flag;		/* unionfs node flag */
 };
+
+struct unionfs_upper_op {
+	struct vnode *dvp, *vp, *parent, *source, *found;
+	struct componentname cn;
+	char *path;
+	int dmode, mode;
+	bool source_locked, one_lock;
+};
+int unionfs_upper_start(struct vnode *, struct vnode *,
+    struct componentname *, u_long, struct unionfs_upper_op *);
+void unionfs_upper_finish(struct unionfs_upper_op *);
+void unionfs_forward_pin(struct vnode *);
+void unionfs_forward_unpin(struct vnode *);
 
 extern struct vop_vector unionfs_vnodeops;
 
@@ -131,8 +145,11 @@ unionfs_check_vnode(struct vnode *vp, const char *file __unused,
 int	unionfs_init(struct vfsconf *);
 int	unionfs_uninit(struct vfsconf *);
 int	unionfs_nodeget(struct mount *, struct vnode *, struct vnode *,
-	    struct vnode *, struct vnode **, struct componentname *);
+	    struct vnode *, struct vnode **, struct componentname *, bool);
 void	unionfs_noderem(struct vnode *);
+void	unionfs_backing_unlock(struct vnode *);
+int	unionfs_lock_drop(struct vnode *);
+void	unionfs_lock_restore(struct vnode *, int);
 struct unionfs_node_status *	unionfs_find_node_status(struct unionfs_node *,
 	    struct thread *td);
 void	unionfs_get_node_status(struct unionfs_node *, struct thread *,
@@ -153,17 +170,17 @@ int	unionfs_mkwhiteout(struct vnode *, struct vnode *,
 int	unionfs_relookup(struct vnode *, struct vnode **,
 	    struct componentname *, struct componentname *, struct thread *,
 	    char *, int, u_long);
-void	unionfs_forward_vop_start_pair(struct vnode *, int *,
-	    struct vnode *, int *);
+void	unionfs_forward_vop_start_pair(struct vnode *, struct vnode *, int *,
+	    struct vnode *, struct vnode *, int *);
 bool	unionfs_forward_vop_finish_pair(struct vnode *, struct vnode *, int,
 	    struct vnode *, struct vnode *, int);
 int	unionfs_set_in_progress_flag(struct vnode *, unsigned int);
 void	unionfs_clear_in_progress_flag(struct vnode *, unsigned int);
 
 static inline void
-unionfs_forward_vop_start(struct vnode *basevp, int *lkflags)
+unionfs_forward_vop_start(struct vnode *vp, struct vnode *basevp, int *lkflags)
 {
-	unionfs_forward_vop_start_pair(basevp, lkflags, NULL, NULL);
+	unionfs_forward_vop_start_pair(vp, basevp, lkflags, NULL, NULL, NULL);
 }
 
 static inline bool
@@ -173,6 +190,25 @@ unionfs_forward_vop_finish(struct vnode *unionvp, struct vnode *basevp,
 	return (unionfs_forward_vop_finish_pair(unionvp, basevp, lkflags,
 	    NULL, NULL, 0));
 }
+
+/* Evaluate a single backing VOP with no public unionfs lock held. */
+#define UNIONFS_FORWARD(vp, basevp, expression) ({                    \
+	struct vnode *_uf_vp = (vp), *_uf_base = (basevp);              \
+	int _uf_mode, _uf_error;                                     \
+	unionfs_forward_vop_start(_uf_vp, _uf_base, &_uf_mode);         \
+	_uf_error = (expression);                                    \
+	if (unionfs_forward_vop_finish(_uf_vp, _uf_base, _uf_mode))     \
+		_uf_error = _uf_error != 0 ? _uf_error : ENOENT;       \
+	_uf_error;                                                   \
+})
+
+#define UNIONFS_FORWARD_VOID(vp, basevp, expression) do {              \
+	struct vnode *_uf_vp = (vp), *_uf_base = (basevp);              \
+	int _uf_mode;                                               \
+	unionfs_forward_vop_start(_uf_vp, _uf_base, &_uf_mode);         \
+	expression;                                                 \
+	unionfs_forward_vop_finish(_uf_vp, _uf_base, _uf_mode);         \
+} while (0)
 
 #define	UNIONFSVPTOLOWERVP(vp) (VTOUNIONFS(vp)->un_lowervp)
 #define	UNIONFSVPTOUPPERVP(vp) (VTOUNIONFS(vp)->un_uppervp)

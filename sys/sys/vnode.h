@@ -1121,6 +1121,7 @@ do {									\
 
 void	vput(struct vnode *vp);
 void	vrele(struct vnode *vp);
+void	vrele_defer(struct vnode *vp);
 void	vref(struct vnode *vp);
 void	vrefact(struct vnode *vp);
 void 	v_addpollinfo(struct vnode *vp);

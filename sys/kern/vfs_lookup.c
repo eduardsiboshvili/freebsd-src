@@ -1138,6 +1138,55 @@ vfs_lookup_failifexists(struct nameidata *ndp)
 	return (EEXIST);
 }
 
+/*
+ * A loopback unmounter releases its covered lock while draining users.
+ * Wait for its outcome without retaining either pathname vnode lock, then
+ * re-read v_mountedhere under the restored covered lock.  References keep
+ * both pathname vnodes and the mount allocation alive during the wait.
+ */
+static int
+vfs_lookup_wait_unmount(struct nameidata *ndp, struct mount *mp)
+{
+	struct vnode *vp, *dvp;
+	int mode, dmode, error;
+
+	vp = ndp->ni_vp;
+	dvp = ndp->ni_dvp;
+	mode = VOP_ISLOCKED(vp);
+	dmode = VOP_ISLOCKED(dvp);
+	vfs_ref(mp);
+	VOP_UNLOCK(vp);
+	if (dvp != vp)
+		VOP_UNLOCK(dvp);
+	error = vfs_busy(mp, 0);
+	if (error == 0)
+		vfs_unbusy(mp);
+	vfs_rel(mp);
+	if (dvp == vp_crossmp) {
+		/*
+		 * crossmp has a synthetic shared lock.  vn_lock_pair() can
+		 * turn this into an exclusive request due to LK_NOSHARE on
+		 * its unused lockmgr object.  Restore it as in cross_mount,
+		 * after taking the real vnode lock; it never blocks.
+		 */
+		vn_lock(vp, mode | LK_RETRY);
+		if (vn_lock(dvp, LK_SHARED | LK_NOWAIT) != 0)
+			panic("vp_crossmp exclusively locked or reclaimed");
+	} else if (dvp == vp)
+		vn_lock(vp, mode | LK_RETRY);
+	else
+		vn_lock_pair(dvp, false, dmode, vp, false, mode);
+	if (VN_IS_DOOMED(vp) || VN_IS_DOOMED(dvp)) {
+		vput(vp);
+		if (dvp != vp)
+			vput(dvp);
+		else
+			vrele(dvp);
+		return (ENOENT);
+	}
+	return (0);
+}
+
 static int __noinline
 vfs_lookup_cross_mount(struct nameidata *ndp)
 {
@@ -1147,6 +1196,7 @@ vfs_lookup_cross_mount(struct nameidata *ndp)
 	int error, crosslkflags;
 	bool crosslock;
 
+	error = 0;
 	cnp = &ndp->ni_cnd;
 	dp = ndp->ni_vp;
 
@@ -1158,6 +1208,14 @@ vfs_lookup_cross_mount(struct nameidata *ndp)
 		mp = dp->v_mountedhere;
 		ASSERT_VOP_LOCKED(dp, __func__);
 		VNPASS((vn_irflag_read(dp) & VIRF_MOUNTPOINT) != 0 && mp != NULL, dp);
+
+		if ((mp->mnt_vfc->vfc_flags & VFCF_LOOPBACK) != 0 &&
+		    (mp->mnt_kern_flag & MNTK_UNMOUNT) != 0) {
+			error = vfs_lookup_wait_unmount(ndp, mp);
+			if (error != 0)
+				break;
+			continue;
+		}
 
 		crosslock = (dp->v_vflag & VV_CROSSLOCK) != 0;
 		crosslkflags = enforce_lkflags(mp, cnp->cn_lkflags);

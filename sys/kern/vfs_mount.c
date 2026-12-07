@@ -2238,7 +2238,7 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
 	struct vnode *coveredvp, *rootvp;
 	int error;
 	uint64_t async_flag;
-	int mnt_gen_r;
+	int mnt_gen_r, covered_lkcount, i;
 	unsigned int retries;
 	bool coveredrec;
 
@@ -2350,6 +2350,7 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
 		vfs_ref(mp);
 
 	coveredrec = false;
+	covered_lkcount = 0;
 	if ((coveredvp = mp->mnt_vnodecovered) != NULL) {
 		mnt_gen_r = mp->mnt_gen;
 		VI_LOCK(coveredvp);
@@ -2411,6 +2412,22 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
 			return (error);
 		}
 	}
+	/*
+	 * Loopback filesystems may acquire locks belonging to their backing
+	 * mounts while draining users or reclaiming vnodes.  The covered
+	 * vnode is not part of that lock hierarchy.  Once new crossings are
+	 * excluded by MNTK_UNMOUNT, release it before waiting for busy users.
+	 * vfs_lookup_cross_mount() must not sleep on this mount with the
+	 * covered lock held.  Restore the caller's depth before VFS cleanup.
+	 */
+	if (coveredvp != NULL &&
+	    (mp->mnt_vfc->vfc_flags & VFCF_LOOPBACK) != 0) {
+		covered_lkcount = coveredvp->v_vnlock->lk_recurse + 1;
+		MNT_IUNLOCK(mp);
+		for (i = 0; i < covered_lkcount; i++)
+			VOP_UNLOCK(coveredvp);
+		MNT_ILOCK(mp);
+	}
 	/* Allow filesystems to detect that a forced unmount is in progress. */
 	if (flags & MNT_FORCE) {
 		mp->mnt_kern_flag |= MNTK_UNMOUNTF;
@@ -2461,6 +2478,8 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
 
 	vfs_deallocate_syncvnode(mp);
 	error = VFS_UNMOUNT(mp, flags);
+	for (i = 0; i < covered_lkcount; i++)
+		vn_lock(coveredvp, LK_EXCLUSIVE | LK_RETRY | LK_CANRECURSE);
 	vn_finished_write(mp);
 	vfs_rel(mp);
 	/*

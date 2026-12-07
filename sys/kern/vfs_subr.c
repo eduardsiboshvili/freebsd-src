@@ -3589,7 +3589,7 @@ vdefer_inactive_unlocked(struct vnode *vp)
 	vdefer_inactive(vp);
 }
 
-enum vput_op { VRELE, VPUT, VUNREF };
+enum vput_op { VRELE, VPUT, VUNREF, VRELE_DEFER };
 
 /*
  * Handle ->v_usecount transitioning to 0.
@@ -3643,6 +3643,9 @@ vput_final(struct vnode *vp, enum vput_op func)
 	want_unlock = false;
 	error = 0;
 	switch (func) {
+	case VRELE_DEFER:
+		vdefer_inactive(vp);
+		return;
 	case VRELE:
 		switch (VOP_ISLOCKED(vp)) {
 		case LK_EXCLUSIVE:
@@ -3726,6 +3729,16 @@ vrele(struct vnode *vp)
 	if (!refcount_release(&vp->v_usecount))
 		return;
 	vput_final(vp, VRELE);
+}
+
+/* Release a use reference without acquiring another vnode lock here. */
+void
+vrele_defer(struct vnode *vp)
+{
+	ASSERT_VI_UNLOCKED(vp, __func__);
+	if (!refcount_release(&vp->v_usecount))
+		return;
+	vput_final(vp, VRELE_DEFER);
 }
 
 /*

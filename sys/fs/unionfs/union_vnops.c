@@ -53,6 +53,7 @@
 #include <sys/stat.h>
 #include <sys/dirent.h>
 #include <sys/proc.h>
+#include <sys/poll.h>
 #include <sys/bio.h>
 #include <sys/buf.h>
 
@@ -91,462 +92,311 @@ unionfs_lookup_isroot(struct componentname *cnp, struct vnode *dvp)
 	return (vfs_lookup_isroot(ndp, dvp));
 }
 
+
+/*
+ * The generic namecache lookup locks a positive hit while its parent is
+ * locked.  Always use unionfs_nodeget() so backing-name revalidation and
+ * the nonblocking child acquisition follow the same path.  Resolve the backing
+ * names and use the unionfs vnode cache instead.  Continue populating the
+ * namecache for reverse lookups, including getcwd and fullpath consumers.
+ */
+static int
+unionfs_lookup_vop(struct vop_lookup_args *ap)
+{
+	struct vnode *dvp;
+	struct componentname *cnp;
+	int error;
+
+	*ap->a_vpp = NULL;
+	dvp = ap->a_dvp;
+	cnp = ap->a_cnp;
+	if (dvp->v_type != VDIR)
+		return (ENOTDIR);
+	if ((cnp->cn_flags & ISLASTCN) != 0 &&
+	    (dvp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+	    (cnp->cn_nameiop == DELETE || cnp->cn_nameiop == RENAME))
+		return (EROFS);
+	error = vn_dir_check_exec(dvp, cnp);
+	if (error != 0)
+		return (error);
+	return (VOP_CACHEDLOOKUP(dvp, ap->a_vpp, cnp));
+}
+
+/* Publish the authoritative backing lookup, including recycled aliases. */
+static void
+unionfs_cache_enter(struct vnode *dvp, struct vnode *vp,
+    struct componentname *cnp)
+{
+	ASSERT_VOP_ELOCKED(dvp, __func__);
+	VNASSERT((VTOUNIONFS(dvp)->un_flag & UNIONFS_LOOKUP_IN_PROGRESS) != 0,
+	    dvp, ("%s: lookup publication not serialized", __func__));
+	/*
+	 * An old alias may be doomed before its reverse entry is purged,
+	 * or a backing name may have been replaced.  Only this serialized
+	 * lookup publishes unionfs entries for the name.  Replace the old
+	 * entry after resolving the backing name; never reuse it as a hit.
+	 */
+	cache_enter_time_flags(dvp, vp, cnp, NULL, NULL, VFS_CACHE_DROPOLD);
+}
+
 static int
 unionfs_lookup(struct vop_cachedlookup_args *ap)
 {
-	struct unionfs_node *dunp, *unp;
-	struct vnode   *dvp, *udvp, *ldvp, *vp, *uvp, *lvp, *dtmpvp;
-	struct vattr	va;
-	struct componentname *cnp;
-	struct thread  *td;
-	uint64_t	cnflags;
-	u_long		nameiop;
-	int		lockflag;
-	int		lkflags;
-	int		error, uerror, lerror;
+	struct unionfs_node *unp;
+	struct vnode *dvp, *udvp, *ldvp, *uvp, *lvp, *vp, *parent;
+	struct componentname *cnp, lcn;
+	struct vattr va;
+	int error, uerror, lerror, mode, parent_mode, leaf_mode;
+	bool whiteout, same;
+	uint64_t generation;
 
-	lockflag = 0;
-	error = uerror = lerror = ENOENT;
-	cnp = ap->a_cnp;
-	nameiop = cnp->cn_nameiop;
-	cnflags = cnp->cn_flags;
 	dvp = ap->a_dvp;
-	dunp = VTOUNIONFS(dvp);
-	udvp = dunp->un_uppervp;
-	ldvp = dunp->un_lowervp;
-	vp = uvp = lvp = NULL;
-	td = curthread;
-	*(ap->a_vpp) = NULL;
-
-	UNIONFS_INTERNAL_DEBUG(
-	    "unionfs_lookup: enter: nameiop=%ld, flags=%lx, path=%s\n",
-	    nameiop, cnflags, cnp->cn_nameptr);
-
+	cnp = ap->a_cnp;
+	*ap->a_vpp = NULL;
 	if (dvp->v_type != VDIR)
 		return (ENOTDIR);
-
-	/*
-	 * If read-only and op is not LOOKUP, will return EROFS.
-	 */
-	if ((cnflags & ISLASTCN) &&
-	    (dvp->v_mount->mnt_flag & MNT_RDONLY) &&
-	    LOOKUP != nameiop)
+	if ((cnp->cn_flags & ISLASTCN) != 0 &&
+	    (dvp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+	    cnp->cn_nameiop != LOOKUP)
 		return (EROFS);
-
-	/*
-	 * Note that a lookup is in-flight, and block if another lookup
-	 * is already in-flight against dvp.  This is done because we may
-	 * end up dropping dvp's lock to look up a lower vnode or to create
-	 * a shadow directory, opening up the possibility of parallel lookups
-	 * against the same directory creating duplicate unionfs vnodes for
-	 * the same file(s).  Note that if this function encounters an
-	 * in-progress lookup for the directory, it will block until the
-	 * lookup is complete and then return ERELOOKUP to allow any
-	 * existing unionfs vnode to be loaded from the VFS cache.
-	 * This is really a hack; filesystems that support MNTK_LOOKUP_SHARED
-	 * (which unionfs currently doesn't) seem to deal with this by using
-	 * the vfs_hash_* functions to manage a per-mount vnode cache keyed
-	 * by the inode number (or some roughly equivalent unique ID
-	 * usually assocated with the storage medium).  It may make sense
-	 * for unionfs to adopt something similar as a replacement for its
-	 * current half-baked directory-only cache implementation, particularly
-	 * if we want to support MNTK_LOOKUP_SHARED here.
-	 */
+	if (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') {
+		vref(dvp);
+		*ap->a_vpp = dvp;
+		return (0);
+	}
+	unp = VTOUNIONFS(dvp);
+	if ((cnp->cn_flags & ISDOTDOT) != 0) {
+		if (cnp->cn_nameiop != LOOKUP && unp->un_uppervp == NULL)
+			return (EROFS);
+		if (unionfs_lookup_isroot(cnp, unp->un_uppervp) ||
+		    unionfs_lookup_isroot(cnp, unp->un_lowervp))
+			return (ENOENT);
+		if (unp->un_dvp == NULL)
+			return (ENOENT);
+		parent = unp->un_dvp;
+		vref(parent);
+		mode = VOP_ISLOCKED(dvp);
+		parent_mode = cnp->cn_lkflags & LK_TYPE_MASK;
+		VOP_UNLOCK(dvp);
+		if (parent_mode != 0)
+			vn_lock_pair(parent, false, parent_mode, dvp, false, mode);
+		else
+			vn_lock(dvp, mode | LK_RETRY);
+		if (VN_IS_DOOMED(parent) || VN_IS_DOOMED(dvp)) {
+			if (parent_mode != 0)
+				VOP_UNLOCK(parent);
+			vrele_defer(parent);
+			return (ENOENT);
+		}
+		*ap->a_vpp = parent;
+		return (0);
+	}
 	error = unionfs_set_in_progress_flag(dvp, UNIONFS_LOOKUP_IN_PROGRESS);
 	if (error != 0)
 		return (error);
-	/*
-	 * lookup dotdot
-	 */
-	if (cnflags & ISDOTDOT) {
-		if (LOOKUP != nameiop && udvp == NULL) {
-			error = EROFS;
-			goto unionfs_lookup_return;
-		}
+	unp = VTOUNIONFS(dvp);
+	udvp = unp->un_uppervp;
+	ldvp = unp->un_lowervp;
+	generation = unp->un_generation;
+	uvp = lvp = vp = NULL;
+	uerror = lerror = ENOENT;
+	whiteout = false;
 
-		if (unionfs_lookup_isroot(cnp, udvp) ||
-		    unionfs_lookup_isroot(cnp, ldvp)) {
-			error = ENOENT;
-			goto unionfs_lookup_return;
-		}
-
-		if (udvp != NULL)
-			dtmpvp = udvp;
-		else
-			dtmpvp = ldvp;
-
-		unionfs_forward_vop_start(dtmpvp, &lkflags);
-		error = VOP_LOOKUP(dtmpvp, &vp, cnp);
-		unionfs_forward_vop_finish(dvp, dtmpvp, lkflags);
-
-		/*
-		 * Drop the lock and reference on vp.  If the lookup was
-		 * successful, we'll either need to exchange vp's lock and
-		 * reference for the unionfs parent vnode's lock and
-		 * reference, or (if dvp was reclaimed) we'll need to drop
-		 * vp's lock and reference to return early.
-		 */
-		if (vp != NULL)
-			vput(vp);
-		dunp = VTOUNIONFS(dvp);
-		if (error == 0 && dunp == NULL)
-			error = ENOENT;
-
-		if (error == 0) {
-			dtmpvp = dunp->un_dvp;
-			vref(dtmpvp);
-			VOP_UNLOCK(dvp);
-			*(ap->a_vpp) = dtmpvp;
-
-			vn_lock(dtmpvp, cnp->cn_lkflags | LK_RETRY);
-
-			if (VN_IS_DOOMED(dtmpvp)) {
-				vput(dtmpvp);
-				*(ap->a_vpp) = NULL;
-				error = ENOENT;
-			}
-			vn_lock(dvp, LK_EXCLUSIVE | LK_RETRY);
-		}
-
-		goto unionfs_lookup_cleanup;
-	}
-
-	/*
-	 * Lookup lower layer.  We do this before looking up the the upper
-	 * layer, as we may drop the upper parent directory's lock, and we
-	 * want to ensure the upper parent remains locked from the point of
-	 * lookup through any ensuing VOP that may require it to be locked.
-	 * The cost of this is that we may end up performing an unnecessary
-	 * lower layer lookup if a whiteout is present in the upper layer.
-	 */
-	if (ldvp != NULL && !(cnflags & DOWHITEOUT)) {
-		struct componentname lcn;
-		bool is_dot;
-
-		if (udvp != NULL) {
-			vref(ldvp);
-			VOP_UNLOCK(dvp);
-			vn_lock(ldvp, LK_EXCLUSIVE | LK_RETRY);
-		}
-
+	if (ldvp != NULL && (cnp->cn_flags & DOWHITEOUT) == 0) {
 		lcn = *cnp;
-		/* always op is LOOKUP */
 		lcn.cn_nameiop = LOOKUP;
-		lcn.cn_flags = cnflags;
-		is_dot = false;
-
-		if (udvp == NULL)
-			unionfs_forward_vop_start(ldvp, &lkflags);
+		lcn.cn_lkflags = LK_EXCLUSIVE;
+		unionfs_forward_vop_start(dvp, ldvp, &mode);
 		lerror = VOP_LOOKUP(ldvp, &lvp, &lcn);
-		if (udvp == NULL &&
-		    unionfs_forward_vop_finish(dvp, ldvp, lkflags)) {
-			if (lvp != NULL)
-				VOP_UNLOCK(lvp);
-			error =  ENOENT;
-			goto unionfs_lookup_cleanup;
-		}
-
-		if (udvp == NULL)
-			cnp->cn_flags = lcn.cn_flags;
-
-		if (lerror == 0) {
-			if (ldvp == lvp) {	/* is dot */
-				vrele(lvp);
-				*(ap->a_vpp) = dvp;
-				vref(dvp);
-				is_dot = true;
-				error = lerror;
-			} else if (lvp != NULL)
-				VOP_UNLOCK(lvp);
-		}
-
-		if (udvp != NULL) {
-			vput(ldvp);
-			vn_lock(dvp, LK_EXCLUSIVE | LK_RETRY);
-			if (VN_IS_DOOMED(dvp))
-				error = ENOENT;
-		}
-		if (is_dot)
-			goto unionfs_lookup_return;
-		else if (error != 0)
-			goto unionfs_lookup_cleanup;
-	}
-	/*
-	 * lookup upper layer
-	 */
-	if (udvp != NULL) {
-		bool iswhiteout = false;
-
-		unionfs_forward_vop_start(udvp, &lkflags);
-		uerror = VOP_LOOKUP(udvp, &uvp, cnp);
-		if (unionfs_forward_vop_finish(dvp, udvp, lkflags)) {
-			if (uvp != NULL)
-				VOP_UNLOCK(uvp);
-			error = ENOENT;
-			goto unionfs_lookup_cleanup;
-		}
-
-		if (uerror == 0) {
-			if (udvp == uvp) {	/* is dot */
-				if (lvp != NULL)
-					vrele(lvp);
-				vrele(uvp);
-				*(ap->a_vpp) = dvp;
-				vref(dvp);
-
-				error = uerror;
-				goto unionfs_lookup_return;
-			} else if (uvp != NULL)
-				VOP_UNLOCK(uvp);
-		}
-
-		/* check whiteout */
-		if ((uerror == ENOENT || uerror == EJUSTRETURN) &&
-		    (cnp->cn_flags & ISWHITEOUT))
-			iswhiteout = true;
-		else if (VOP_GETATTR(udvp, &va, cnp->cn_cred) == 0 &&
-		    (va.va_flags & OPAQUE))
-			iswhiteout = true;
-
-		if (iswhiteout && lvp != NULL) {
-			vrele(lvp);
+		same = lvp == ldvp;
+		if (lvp != NULL && !same)
+			VOP_UNLOCK(lvp);
+		unionfs_forward_vop_finish(dvp, ldvp, mode);
+		if (same) {
+			vrele_defer(lvp);
 			lvp = NULL;
+			vref(dvp);
+			*ap->a_vpp = dvp;
+			error = 0;
+			goto out;
 		}
-
-#if 0
-		UNIONFS_INTERNAL_DEBUG(
-		    "unionfs_lookup: debug: whiteout=%d, path=%s\n",
-		    iswhiteout, cnp->cn_nameptr);
-#endif
 	}
-
-	/*
-	 * check lookup result
-	 */
-	if (uvp == NULL && lvp == NULL) {
-		error = (udvp != NULL ? uerror : lerror);
-		goto unionfs_lookup_return;
+	if (udvp != NULL) {
+		leaf_mode = cnp->cn_lkflags;
+		cnp->cn_lkflags = LK_EXCLUSIVE;
+		unionfs_forward_vop_start(dvp, udvp, &mode);
+		uerror = VOP_LOOKUP(udvp, &uvp, cnp);
+		same = uvp == udvp;
+		if (uvp != NULL && !same)
+			VOP_UNLOCK(uvp);
+		if ((uerror == ENOENT || uerror == EJUSTRETURN) &&
+		    (cnp->cn_flags & ISWHITEOUT) != 0)
+			whiteout = true;
+		else if (VOP_GETATTR(udvp, &va, cnp->cn_cred) == 0 &&
+		    (va.va_flags & OPAQUE) != 0)
+			whiteout = true;
+		unionfs_forward_vop_finish(dvp, udvp, mode);
+		cnp->cn_lkflags = leaf_mode;
+		if (same) {
+			vrele_defer(uvp);
+			uvp = NULL;
+			vref(dvp);
+			*ap->a_vpp = dvp;
+			error = 0;
+			goto out;
+		}
 	}
-
-	/*
-	 * check vnode type
-	 */
-	if (uvp != NULL && lvp != NULL && uvp->v_type != lvp->v_type) {
-		vrele(lvp);
+	if (VN_IS_DOOMED(dvp)) {
+		error = ENOENT;
+		goto out;
+	}
+	unp = VTOUNIONFS(dvp);
+	if (unp->un_uppervp != udvp || unp->un_lowervp != ldvp ||
+	    unp->un_generation != generation) {
+		error = ERELOOKUP;
+		goto out;
+	}
+	if (whiteout && lvp != NULL) {
+		vrele_defer(lvp);
 		lvp = NULL;
 	}
-
-	/*
-	 * check shadow dir
-	 */
-	if (uerror != 0 && uerror != EJUSTRETURN && udvp != NULL &&
-	    lerror == 0 && lvp != NULL && lvp->v_type == VDIR &&
-	    !(dvp->v_mount->mnt_flag & MNT_RDONLY) &&
-	    (1 < cnp->cn_namelen || '.' != *(cnp->cn_nameptr))) {
-		/* get unionfs vnode in order to create a new shadow dir. */
+	if (uvp == NULL && lvp == NULL) {
+		error = udvp != NULL ? uerror : lerror;
+		goto out;
+	}
+	if (uvp != NULL && lvp != NULL && uvp->v_type != lvp->v_type) {
+		vrele_defer(lvp);
+		lvp = NULL;
+	}
+	if (uvp == NULL && lvp != NULL && lvp->v_type == VDIR &&
+	    udvp != NULL && (dvp->v_mount->mnt_flag & MNT_RDONLY) == 0) {
 		error = unionfs_nodeget(dvp->v_mount, NULL, lvp, dvp, &vp,
-					cnp);
+		    cnp, true);
 		if (error != 0)
-			goto unionfs_lookup_cleanup;
-
-		if (LK_SHARED == (cnp->cn_lkflags & LK_TYPE_MASK))
-			VOP_UNLOCK(vp);
-		if (LK_EXCLUSIVE != VOP_ISLOCKED(vp)) {
+			goto out;
+		if ((cnp->cn_lkflags & LK_TYPE_MASK) != LK_EXCLUSIVE) {
+			if ((cnp->cn_lkflags & LK_TYPE_MASK) != 0)
+				VOP_UNLOCK(vp);
 			vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
-			lockflag = 1;
 		}
-		unp = VTOUNIONFS(vp);
-		if (unp == NULL)
-			error = ENOENT;
-		else
-			error = unionfs_mkshadowdir(dvp, vp, cnp, td);
-		if (lockflag != 0)
+		error = unionfs_mkshadowdir(dvp, vp, cnp, curthread);
+		if (error == EEXIST)
+			error = ERELOOKUP;
+		if (error == 0 && (cnp->cn_lkflags & LK_SHARED) != 0)
+			vn_lock(vp, LK_DOWNGRADE);
+		else if (error == 0 && (cnp->cn_lkflags & LK_TYPE_MASK) == 0)
 			VOP_UNLOCK(vp);
 		if (error != 0) {
-			UNIONFSDEBUG(
-			    "unionfs_lookup: Unable to create shadow dir.");
-			if ((cnp->cn_lkflags & LK_TYPE_MASK) == LK_EXCLUSIVE)
-				vput(vp);
-			else
-				vrele(vp);
-			goto unionfs_lookup_cleanup;
+			vput(vp);
+			vp = NULL;
+			goto out;
 		}
-		/*
-		 * TODO: Since unionfs_mkshadowdir() relocks udvp after
-		 * creating the new directory, return ERELOOKUP here?
-		 */
-		if ((cnp->cn_lkflags & LK_TYPE_MASK) == LK_SHARED)
-			vn_lock(vp, LK_SHARED | LK_RETRY);
-	}
-	/*
-	 * get unionfs vnode.
-	 */
-	else {
-		if (uvp != NULL)
-			error = uerror;
-		else
-			error = lerror;
+	} else {
+		error = unionfs_nodeget(dvp->v_mount, uvp, lvp, dvp, &vp,
+		    cnp, true);
 		if (error != 0)
-			goto unionfs_lookup_cleanup;
-		error = unionfs_nodeget(dvp->v_mount, uvp, lvp,
-		    dvp, &vp, cnp);
-		if (error != 0) {
-			UNIONFSDEBUG(
-			    "unionfs_lookup: Unable to create unionfs vnode.");
-			goto unionfs_lookup_cleanup;
-		}
+			goto out;
 	}
-
 	if (VN_IS_DOOMED(dvp) || VN_IS_DOOMED(vp)) {
+		if ((cnp->cn_lkflags & LK_TYPE_MASK) != 0)
+			VOP_UNLOCK(vp);
+		vrele_defer(vp);
 		error = ENOENT;
-		vput(vp);
-		goto unionfs_lookup_cleanup;
+		goto out;
 	}
-
-	*(ap->a_vpp) = vp;
-
-	if (cnflags & MAKEENTRY)
-		cache_enter(dvp, vp, cnp);
-
-unionfs_lookup_cleanup:
+	*ap->a_vpp = vp;
+	error = 0;
+	if ((cnp->cn_flags & MAKEENTRY) != 0)
+		unionfs_cache_enter(dvp, vp, cnp);
+out:
 	if (uvp != NULL)
-		vrele(uvp);
+		vrele_defer(uvp);
 	if (lvp != NULL)
-		vrele(lvp);
-
-	if (error == ENOENT && (cnflags & MAKEENTRY) != 0 &&
+		vrele_defer(lvp);
+	if (error == ENOENT && (cnp->cn_flags & MAKEENTRY) != 0 &&
 	    !VN_IS_DOOMED(dvp))
-		cache_enter(dvp, NULL, cnp);
-
-unionfs_lookup_return:
+		unionfs_cache_enter(dvp, NULL, cnp);
 	unionfs_clear_in_progress_flag(dvp, UNIONFS_LOOKUP_IN_PROGRESS);
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_lookup: leave (%d)\n", error);
-
 	return (error);
 }
 
 static int
 unionfs_create(struct vop_create_args *ap)
 {
-	struct unionfs_node *dunp;
-	struct componentname *cnp;
-	struct vnode   *udvp;
-	struct vnode   *vp;
-	int		error;
+	struct unionfs_upper_op op;
+	struct vnode *vp;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_create: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_dvp);
-
-	dunp = VTOUNIONFS(ap->a_dvp);
-	cnp = ap->a_cnp;
-	udvp = dunp->un_uppervp;
-	error = EROFS;
-
-	if (udvp != NULL) {
-		int lkflags;
-		bool vp_created = false;
-		unionfs_forward_vop_start(udvp, &lkflags);
-		error = VOP_CREATE(udvp, &vp, cnp, ap->a_vap);
-		if (error == 0)
-			vp_created = true;
-		if (__predict_false(unionfs_forward_vop_finish(ap->a_dvp, udvp,
-		    lkflags)) && error == 0) {
-			error = ENOENT;
-		}
-		if (error == 0) {
-			VOP_UNLOCK(vp);
-			error = unionfs_nodeget(ap->a_dvp->v_mount, vp, NULL,
-						ap->a_dvp, ap->a_vpp, cnp);
-			vrele(vp);
-		} else if (vp_created)
-			vput(vp);
-	}
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_create: leave (%d)\n", error);
-
+	*ap->a_vpp = NULL;
+	error = unionfs_upper_start(ap->a_dvp, NULL, ap->a_cnp, CREATE, &op);
+	if (error != 0)
+		return (error);
+	vp = NULL;
+	error = VOP_CREATE(op.parent, &vp, &op.cn, ap->a_vap);
+	if (vp != NULL)
+		VOP_UNLOCK(vp);
+	unionfs_upper_finish(&op);
+	if (error == 0 && VN_IS_DOOMED(ap->a_dvp))
+		error = ENOENT;
+	if (error == 0)
+		error = unionfs_nodeget(ap->a_dvp->v_mount, vp, NULL,
+		    ap->a_dvp, ap->a_vpp, ap->a_cnp, false);
+	if (vp != NULL)
+		vrele_defer(vp);
 	return (error);
 }
 
 static int
 unionfs_whiteout(struct vop_whiteout_args *ap)
 {
-	struct unionfs_node *dunp;
-	struct componentname *cnp;
-	struct vnode   *udvp;
-	int		error;
+	struct unionfs_upper_op op;
+	struct vnode *udvp;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_whiteout: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_dvp);
-
-	dunp = VTOUNIONFS(ap->a_dvp);
-	cnp = ap->a_cnp;
-	udvp = dunp->un_uppervp;
-	error = EOPNOTSUPP;
-
-	if (udvp != NULL) {
-		int lkflags;
-		switch (ap->a_flags) {
-		case CREATE:
-		case DELETE:
-		case LOOKUP:
-			unionfs_forward_vop_start(udvp, &lkflags);
-			error = VOP_WHITEOUT(udvp, cnp, ap->a_flags);
-			unionfs_forward_vop_finish(ap->a_dvp, udvp, lkflags);
-			break;
-		default:
-			error = EINVAL;
-			break;
-		}
+	if (ap->a_flags == LOOKUP) {
+		udvp = VTOUNIONFS(ap->a_dvp)->un_uppervp;
+		if (udvp == NULL)
+			return (EOPNOTSUPP);
+		return (UNIONFS_FORWARD(ap->a_dvp, udvp,
+		    VOP_WHITEOUT(udvp, ap->a_cnp, LOOKUP)));
 	}
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_whiteout: leave (%d)\n", error);
-
+	if (ap->a_flags != CREATE && ap->a_flags != DELETE)
+		return (EINVAL);
+	error = unionfs_upper_start(ap->a_dvp, NULL, ap->a_cnp,
+	    ap->a_flags, &op);
+	if (error != 0)
+		return (error);
+	if (ap->a_flags == DELETE && (op.cn.cn_flags & ISWHITEOUT) == 0)
+		error = ERELOOKUP;
+	else
+		error = VOP_WHITEOUT(op.parent, &op.cn, ap->a_flags);
+	unionfs_upper_finish(&op);
 	return (error);
 }
 
 static int
 unionfs_mknod(struct vop_mknod_args *ap)
 {
-	struct unionfs_node *dunp;
-	struct componentname *cnp;
-	struct vnode   *udvp;
-	struct vnode   *vp;
-	int		error;
+	struct unionfs_upper_op op;
+	struct vnode *vp;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_mknod: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_dvp);
-
-	dunp = VTOUNIONFS(ap->a_dvp);
-	cnp = ap->a_cnp;
-	udvp = dunp->un_uppervp;
-	error = EROFS;
-
-	if (udvp != NULL) {
-		int lkflags;
-		bool vp_created = false;
-		unionfs_forward_vop_start(udvp, &lkflags);
-		error = VOP_MKNOD(udvp, &vp, cnp, ap->a_vap);
-		if (error == 0)
-			vp_created = true;
-		if (__predict_false(unionfs_forward_vop_finish(ap->a_dvp, udvp,
-		    lkflags)) && error == 0) {
-			error = ENOENT;
-		}
-		if (error == 0) {
-			VOP_UNLOCK(vp);
-			error = unionfs_nodeget(ap->a_dvp->v_mount, vp, NULL,
-						ap->a_dvp, ap->a_vpp, cnp);
-			vrele(vp);
-		} else if (vp_created)
-			vput(vp);
-	}
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_mknod: leave (%d)\n", error);
-
+	*ap->a_vpp = NULL;
+	error = unionfs_upper_start(ap->a_dvp, NULL, ap->a_cnp, CREATE, &op);
+	if (error != 0)
+		return (error);
+	vp = NULL;
+	error = VOP_MKNOD(op.parent, &vp, &op.cn, ap->a_vap);
+	if (vp != NULL)
+		VOP_UNLOCK(vp);
+	unionfs_upper_finish(&op);
+	if (error == 0 && VN_IS_DOOMED(ap->a_dvp))
+		error = ENOENT;
+	if (error == 0)
+		error = unionfs_nodeget(ap->a_dvp->v_mount, vp, NULL,
+		    ap->a_dvp, ap->a_vpp, ap->a_cnp, false);
+	if (vp != NULL)
+		vrele_defer(vp);
 	return (error);
 }
 
@@ -580,20 +430,9 @@ unionfs_downgrade_lock(struct vnode *vp, enum unionfs_lkupgrade status)
 }
 
 /*
- * Exchange the default (upper vnode) lock on a unionfs vnode for the lower
- * vnode lock, in support of operations that require access to the lower vnode
- * even when an upper vnode is present.  We don't use vn_lock_pair() to hold
- * both vnodes at the same time, primarily because the caller may proceed
- * to issue VOPs to the lower layer which re-lock or perform other operations
- * which may not be safe in the presence of a locked vnode from another FS.
- * Moreover, vn_lock_pair()'s deadlock resolution approach can introduce
- * additional overhead that isn't necessary on these paths.
- *
- * vp must be a locked unionfs vnode; the lock state of this vnode is
- * returned through *lkflags for later use in unionfs_unlock_lvp().
- *
- * Returns the locked lower vnode, or NULL if the lower vnode (and therefore
- * also the unionfs vnode above it) has been doomed.
+ * Temporarily exchange the private unionfs lock for its lower vnode lock.
+ * Open/close/readdir serialize their status state and pin reclamation while
+ * using this helper.  The returned lower vnode carries an extra reference.
  */
 static struct vnode *
 unionfs_lock_lvp(struct vnode *vp, int *lkflags)
@@ -604,22 +443,19 @@ unionfs_lock_lvp(struct vnode *vp, int *lkflags)
 	unp = VTOUNIONFS(vp);
 	lvp = unp->un_lowervp;
 	ASSERT_VOP_LOCKED(vp, __func__);
-	ASSERT_VOP_UNLOCKED(lvp, __func__);
-	*lkflags = VOP_ISLOCKED(vp);
 	vref(lvp);
-	VOP_UNLOCK(vp);
-	vn_lock(lvp, *lkflags | LK_RETRY);
+	*lkflags = unionfs_lock_drop(vp);
+	vn_lock(lvp, (*lkflags & LK_TYPE_MASK) | LK_RETRY | LK_CANRECURSE);
 	if (VN_IS_DOOMED(lvp)) {
 		vput(lvp);
 		lvp = NULL;
-		vn_lock(vp, *lkflags | LK_RETRY);
+		unionfs_lock_restore(vp, *lkflags);
 	}
 	return (lvp);
 }
 
 /*
- * Undo a previous call to unionfs_lock_lvp(), restoring the default lock
- * on the unionfs vnode.  This function reloads and returns the vnode
+ * Undo unionfs_lock_lvp(), restoring the private unionfs vnode lock.  This function reloads and returns the vnode
  * private data for the unionfs vnode, which will be NULL if the unionfs
  * vnode became doomed while its lock was dropped.  The caller must check
  * for this case.
@@ -630,14 +466,15 @@ unionfs_unlock_lvp(struct vnode *vp, struct vnode *lvp, int lkflags)
 	ASSERT_VOP_LOCKED(lvp, __func__);
 	ASSERT_VOP_UNLOCKED(vp, __func__);
 	vput(lvp);
-	vn_lock(vp, lkflags | LK_RETRY);
+	unionfs_lock_restore(vp, lkflags);
 	return (VTOUNIONFS(vp));
 }
 
 static int
-unionfs_open(struct vop_open_args *ap)
+unionfs_open_impl(struct vop_open_args *ap)
 {
 	struct unionfs_node *unp;
+	vm_object_t object;
 	struct unionfs_node_status *unsp;
 	struct vnode   *vp;
 	struct vnode   *uvp;
@@ -675,9 +512,11 @@ unionfs_open(struct vop_open_args *ap)
 	unp = VTOUNIONFS(vp);
 	uvp = unp->un_uppervp;
 	lvp = unp->un_lowervp;
-	unionfs_get_node_status(unp, td, &unsp);
+	/* Do not keep a status pointer across an operation that drops vp. */
+	unsp = unionfs_find_node_status(unp, td);
 
-	if (unsp->uns_lower_opencnt > 0 || unsp->uns_upper_opencnt > 0) {
+	if (unsp != NULL &&
+	    (unsp->uns_lower_opencnt > 0 || unsp->uns_upper_opencnt > 0)) {
 		/* vnode is already opend. */
 		if (unsp->uns_upper_opencnt > 0)
 			targetvp = uvp;
@@ -693,10 +532,14 @@ unionfs_open(struct vop_open_args *ap)
 			if ((ap->a_mode & FWRITE) && lvp->v_type == VREG) {
 				error = unionfs_copyfile(vp,
 				    !(ap->a_mode & O_TRUNC), cred, td);
-				if (error != 0) {
-					unp = VTOUNIONFS(vp);
+				unp = VTOUNIONFS(vp);
+				if (error != 0)
+					goto unionfs_open_abort;
+				if (unp == NULL) {
+					error = ENOENT;
 					goto unionfs_open_abort;
 				}
+				lvp = unp->un_lowervp;
 				targetvp = uvp = unp->un_uppervp;
 			} else
 				targetvp = lvp;
@@ -704,8 +547,9 @@ unionfs_open(struct vop_open_args *ap)
 			targetvp = uvp;
 	}
 
+	unsp = unionfs_find_node_status(unp, td);
 	if (targetvp == uvp && uvp->v_type == VDIR && lvp != NULL &&
-	    unsp->uns_lower_opencnt <= 0)
+	    (unsp == NULL || unsp->uns_lower_opencnt <= 0))
 		open_lvp = true;
 	else if (targetvp == lvp && uvp != NULL)
 		lock_lvp = true;
@@ -718,9 +562,10 @@ unionfs_open(struct vop_open_args *ap)
 			goto unionfs_open_abort;
 		}
 	} else
-		unionfs_forward_vop_start(targetvp, &lkflags);
+		unionfs_forward_vop_start(vp, targetvp, &lkflags);
 
 	error = VOP_OPEN(targetvp, ap->a_mode, cred, td, ap->a_fp);
+	object = targetvp->v_object;
 
 	if (lock_lvp) {
 		unp = unionfs_unlock_lvp(vp, lvp, lkflags);
@@ -732,6 +577,7 @@ unionfs_open(struct vop_open_args *ap)
 	if (error != 0)
 		goto unionfs_open_abort;
 
+	unp = VTOUNIONFS(vp);
 	if (targetvp == uvp) {
 		if (open_lvp) {
 			unp = NULL;
@@ -748,26 +594,38 @@ unionfs_open(struct vop_open_args *ap)
 				goto unionfs_open_abort;
 			}
 			if (error != 0) {
-				unionfs_forward_vop_start(uvp, &lkflags);
+				unionfs_forward_vop_start(vp, uvp, &lkflags);
 				VOP_CLOSE(uvp, ap->a_mode, cred, td);
 				if (unionfs_forward_vop_finish(vp, uvp, lkflags))
 					unp = NULL;
 				goto unionfs_open_abort;
 			}
+			unionfs_get_node_status(unp, td, &unsp);
 			unsp->uns_node_flag |= UNS_OPENL_4_READDIR;
 			unsp->uns_lower_opencnt++;
 		}
+		unp = VTOUNIONFS(vp);
+		unionfs_get_node_status(unp, td, &unsp);
 		unsp->uns_upper_opencnt++;
 	} else {
+		unp = VTOUNIONFS(vp);
+		unionfs_get_node_status(unp, td, &unsp);
 		unsp->uns_lower_opencnt++;
 		unsp->uns_lower_openmode = ap->a_mode;
 	}
-	vp->v_object = targetvp->v_object;
+	vp->v_object = object;
 
 unionfs_open_abort:
 
-	if (error != 0 && unp != NULL)
-		unionfs_tryrem_node_status(unp, unsp);
+	if (error != 0) {
+		/* A wait or forwarded VOP may have reclaimed either object. */
+		unp = VTOUNIONFS(vp);
+		if (unp != NULL) {
+			unsp = unionfs_find_node_status(unp, td);
+			if (unsp != NULL)
+				unionfs_tryrem_node_status(unp, unsp);
+		}
+	}
 
 unionfs_open_cleanup:
 	unionfs_downgrade_lock(vp, lkstatus);
@@ -777,10 +635,170 @@ unionfs_open_cleanup:
 	return (error);
 }
 
+struct unionfs_open_mount {
+	STAILQ_ENTRY(unionfs_open_mount) link;
+	struct mount *mp;
+};
+
+struct unionfs_open_mounts {
+	STAILQ_HEAD(, unionfs_open_mount) uppers;
+	struct mount *root;
+};
+
+static void
+unionfs_open_mounts_release(struct unionfs_open_mounts *mounts)
+{
+	struct unionfs_open_mount *entry;
+
+	while ((entry = STAILQ_FIRST(&mounts->uppers)) != NULL) {
+		STAILQ_REMOVE_HEAD(&mounts->uppers, link);
+		vfs_unbusy(entry->mp);
+		vfs_rel(entry->mp);
+		free(entry, M_UNIONFSNODE);
+	}
+	vfs_rel(mounts->root);
+}
+
+/*
+ * Upper VOP_OPEN implementations may publish the backing VM object after
+ * we return.  Our forwarding and copy-up paths drop the shared vnode lock,
+ * so a use reference on the unionfs vnode alone does not protect those
+ * upper vnodes against forced unmount.  Busy the registered upper mounts
+ * until the vnode lock has been restored.  Walk every level, since an open
+ * may have arrived through several stacking filesystems.
+ *
+ * Never wait for an unmount while holding the caller's vnode lock.  The
+ * pending-list protocol lets us take mount references without nesting
+ * mount interlocks, and keeps each upper link alive while we drop the
+ * lower mount interlock.  Each distinct upper is busied only once.
+ */
 static int
-unionfs_close(struct vop_close_args *ap)
+unionfs_open_mounts_collect(struct unionfs_open_mounts *mounts,
+    struct mount *mp)
+{
+	struct mount_upper_node *upper;
+	struct unionfs_open_mount *entry;
+	struct mount *ump;
+	int error;
+
+	error = 0;
+	MNT_ILOCK(mp);
+	mp->mnt_upper_pending++;
+	TAILQ_FOREACH(upper, &mp->mnt_uppers, mnt_upper_link) {
+		ump = upper->mp;
+		MNT_IUNLOCK(mp);
+		if (ump == mounts->root)
+			goto next;
+		STAILQ_FOREACH(entry, &mounts->uppers, link) {
+			if (entry->mp == ump)
+				break;
+		}
+		if (entry != NULL)
+			goto next;
+		entry = malloc(sizeof(*entry), M_UNIONFSNODE, M_WAITOK);
+		vfs_ref(ump);
+		error = vfs_busy(ump, MBF_NOWAIT);
+		if (error != 0) {
+			vfs_rel(ump);
+			free(entry, M_UNIONFSNODE);
+		} else {
+			entry->mp = ump;
+			STAILQ_INSERT_TAIL(&mounts->uppers, entry, link);
+		}
+next:
+		MNT_ILOCK(mp);
+		if (error != 0)
+			break;
+	}
+	mp->mnt_upper_pending--;
+	if (mp->mnt_upper_pending == 0 &&
+	    (mp->mnt_kern_flag & MNTK_UPPER_WAITER) != 0) {
+		mp->mnt_kern_flag &= ~MNTK_UPPER_WAITER;
+		wakeup(&mp->mnt_uppers);
+	}
+	MNT_IUNLOCK(mp);
+	return (error);
+}
+
+static int
+unionfs_open_mounts_acquire(struct vnode *vp,
+    struct unionfs_open_mounts *mounts)
+{
+	struct unionfs_open_mount *entry;
+	int error;
+
+	STAILQ_INIT(&mounts->uppers);
+	mounts->root = vp->v_mount;
+	vfs_ref(mounts->root);
+	error = unionfs_open_mounts_collect(mounts, mounts->root);
+	if (error == 0) {
+		/* Appending during traversal also visits newly found levels. */
+		STAILQ_FOREACH(entry, &mounts->uppers, link) {
+			error = unionfs_open_mounts_collect(mounts, entry->mp);
+			if (error != 0)
+				break;
+		}
+	}
+	if (error != 0)
+		unionfs_open_mounts_release(mounts);
+	return (error);
+}
+
+static int
+unionfs_open(struct vop_open_args *ap)
 {
 	struct unionfs_node *unp;
+	struct vnode *basevp;
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	struct unionfs_open_mounts mounts;
+	bool protect_uppers;
+	int error;
+
+	vp = ap->a_vp;
+	if (vp->v_type == VFIFO) {
+		ASSERT_VOP_ELOCKED(vp, __func__);
+		unp = VTOUNIONFS(vp);
+		if (unp == NULL)
+			return (ENOENT);
+		basevp = unp->un_uppervp != NULL ?
+		    unp->un_uppervp : unp->un_lowervp;
+		/* Native FIFO open drops its lock while waiting for a peer. */
+		return (UNIONFS_FORWARD(vp, basevp,
+		    VOP_OPEN(basevp, ap->a_mode, ap->a_cred, ap->a_td,
+		    ap->a_fp)));
+	}
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	protect_uppers = vp->v_type == VREG || vp->v_type == VDIR;
+	if (protect_uppers) {
+		error = unionfs_open_mounts_acquire(vp, &mounts);
+		if (error != 0) {
+			unionfs_downgrade_lock(vp, upgrade);
+			return (error);
+		}
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_open_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
+	if (protect_uppers) {
+		ASSERT_VOP_LOCKED(vp, __func__);
+		unionfs_open_mounts_release(&mounts);
+	}
+	return (error);
+}
+
+static int
+unionfs_close_impl(struct vop_close_args *ap)
+{
+	struct unionfs_node *unp;
+	vm_object_t object;
 	struct unionfs_node_status *unsp;
 	struct ucred   *cred;
 	struct thread  *td;
@@ -840,9 +858,10 @@ unionfs_close(struct vop_close_args *ap)
 			goto unionfs_close_abort;
 		}
 	} else
-		unionfs_forward_vop_start(ovp, &lkflags);
+		unionfs_forward_vop_start(vp, ovp, &lkflags);
 
 	error = VOP_CLOSE(ovp, ap->a_fflag, cred, td);
+	object = ovp->v_object;
 
 	if (lock_lvp) {
 		unp = unionfs_unlock_lvp(vp, lvp, lkflags);
@@ -854,7 +873,9 @@ unionfs_close(struct vop_close_args *ap)
 	if (error != 0)
 		goto unionfs_close_abort;
 
-	vp->v_object = ovp->v_object;
+	unp = VTOUNIONFS(vp);
+	unsp = td != NULL ? unionfs_find_node_status(unp, td) : NULL;
+	vp->v_object = object;
 
 	if (ovp == uvp) {
 		if (unsp != NULL && ((--unsp->uns_upper_opencnt) == 0)) {
@@ -871,11 +892,16 @@ unionfs_close(struct vop_close_args *ap)
 					error = ENOENT;
 					goto unionfs_close_abort;
 				}
+				unsp = unionfs_find_node_status(unp, td);
 				unsp->uns_node_flag &= ~UNS_OPENL_4_READDIR;
 				unsp->uns_lower_opencnt--;
 			}
-			if (unsp->uns_lower_opencnt > 0)
-				vp->v_object = lvp->v_object;
+			if (unsp->uns_lower_opencnt > 0) {
+				unionfs_forward_vop_start(vp, lvp, &lkflags);
+				object = lvp->v_object;
+				unionfs_forward_vop_finish(vp, lvp, lkflags);
+				vp->v_object = object;
+			}
 		}
 	} else if (unsp != NULL)
 		unsp->uns_lower_opencnt--;
@@ -889,6 +915,41 @@ unionfs_close_cleanup:
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_close: leave (%d)\n", error);
 
+	return (error);
+}
+
+static int
+unionfs_close(struct vop_close_args *ap)
+{
+	struct unionfs_node *unp;
+	struct vnode *basevp;
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	if (vp->v_type == VFIFO) {
+		ASSERT_VOP_ELOCKED(vp, __func__);
+		unp = VTOUNIONFS(vp);
+		if (unp == NULL)
+			return (ENOENT);
+		basevp = unp->un_uppervp != NULL ?
+		    unp->un_uppervp : unp->un_lowervp;
+		/* Close must wake peers even while another FIFO open waits. */
+		return (UNIONFS_FORWARD(vp, basevp,
+		    VOP_CLOSE(basevp, ap->a_fflag, ap->a_cred, ap->a_td)));
+	}
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_close_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
 	return (error);
 }
 
@@ -945,7 +1006,7 @@ unionfs_check_corrected_access(accmode_t accmode, struct vattr *va,
 static int
 unionfs_access(struct vop_access_args *ap)
 {
-	struct unionfs_mount *ump;
+	struct unionfs_mount *ump, um;
 	struct unionfs_node *unp;
 	struct vnode   *uvp;
 	struct vnode   *lvp;
@@ -958,7 +1019,8 @@ unionfs_access(struct vop_access_args *ap)
 
 	KASSERT_UNIONFS_VNODE(ap->a_vp);
 
-	ump = MOUNTTOUNIONFSMOUNT(ap->a_vp->v_mount);
+	um = *MOUNTTOUNIONFSMOUNT(ap->a_vp->v_mount);
+	ump = &um;
 	unp = VTOUNIONFS(ap->a_vp);
 	uvp = unp->un_uppervp;
 	lvp = unp->un_lowervp;
@@ -979,7 +1041,7 @@ unionfs_access(struct vop_access_args *ap)
 	}
 
 	if (uvp != NULL) {
-		error = VOP_ACCESS(uvp, accmode, ap->a_cred, td);
+		error = UNIONFS_FORWARD(ap->a_vp, uvp, VOP_ACCESS(uvp, accmode, ap->a_cred, td));
 
 		UNIONFS_INTERNAL_DEBUG("unionfs_access: leave (%d)\n", error);
 
@@ -1001,8 +1063,8 @@ unionfs_access(struct vop_access_args *ap)
 			    ap->a_vp->v_type == VDIR) {
 				/* check shadow file/dir */
 				if (ump->um_copymode != UNIONFS_TRANSPARENT) {
-					error = unionfs_create_uppervattr(ump,
-					    lvp, &va, ap->a_cred, td);
+					error = UNIONFS_FORWARD(ap->a_vp, lvp,
+					    unionfs_create_uppervattr(ump, lvp, &va, ap->a_cred, td));
 					if (error != 0)
 						return (error);
 
@@ -1015,7 +1077,7 @@ unionfs_access(struct vop_access_args *ap)
 			accmode &= ~(VWRITE | VAPPEND);
 			accmode |= VREAD; /* will copy to upper */
 		}
-		error = VOP_ACCESS(lvp, accmode, ap->a_cred, td);
+		error = UNIONFS_FORWARD(ap->a_vp, lvp, VOP_ACCESS(lvp, accmode, ap->a_cred, td));
 	}
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_access: leave (%d)\n", error);
@@ -1045,7 +1107,7 @@ unionfs_getattr(struct vop_getattr_args *ap)
 	td = curthread;
 
 	if (uvp != NULL) {
-		if ((error = VOP_GETATTR(uvp, ap->a_vap, ap->a_cred)) == 0)
+		if ((error = UNIONFS_FORWARD(ap->a_vp, uvp, VOP_GETATTR(uvp, ap->a_vap, ap->a_cred))) == 0)
 			ap->a_vap->va_fsid =
 			    ap->a_vp->v_mount->mnt_stat.f_fsid.val[0];
 
@@ -1057,7 +1119,7 @@ unionfs_getattr(struct vop_getattr_args *ap)
 		return (error);
 	}
 
-	error = VOP_GETATTR(lvp, ap->a_vap, ap->a_cred);
+	error = UNIONFS_FORWARD(ap->a_vp, lvp, VOP_GETATTR(lvp, ap->a_vap, ap->a_cred));
 
 	if (error == 0 && (ump->um_uppermp->mnt_flag & MNT_RDONLY) == 0) {
 		/* correct the attr toward shadow file/dir. */
@@ -1101,9 +1163,12 @@ unionfs_setattr(struct vop_setattr_args *ap)
 	vap = ap->a_vap;
 
 	if ((ap->a_vp->v_mount->mnt_flag & MNT_RDONLY) &&
-	    (vap->va_flags != VNOVAL || vap->va_uid != (uid_t)VNOVAL ||
+	    (vap->va_flags != VNOVAL || vap->va_size != VNOVAL ||
+	     vap->va_uid != (uid_t)VNOVAL ||
 	     vap->va_gid != (gid_t)VNOVAL || vap->va_atime.tv_sec != VNOVAL ||
-	     vap->va_mtime.tv_sec != VNOVAL || vap->va_mode != (mode_t)VNOVAL))
+	     vap->va_mtime.tv_sec != VNOVAL ||
+	     vap->va_birthtime.tv_sec != VNOVAL ||
+	     vap->va_mode != (mode_t)VNOVAL))
 		return (EROFS);
 
 	if (uvp == NULL && lvp->v_type == VREG) {
@@ -1111,12 +1176,13 @@ unionfs_setattr(struct vop_setattr_args *ap)
 		    ap->a_cred, td);
 		if (error != 0)
 			return (error);
+		unp = VTOUNIONFS(ap->a_vp);
 		uvp = unp->un_uppervp;
 	}
 
 	if (uvp != NULL) {
 		int lkflags;
-		unionfs_forward_vop_start(uvp, &lkflags);
+		unionfs_forward_vop_start(ap->a_vp, uvp, &lkflags);
 		error = VOP_SETATTR(uvp, vap, ap->a_cred);
 		unionfs_forward_vop_finish(ap->a_vp, uvp, lkflags);
 	}
@@ -1140,7 +1206,7 @@ unionfs_read(struct vop_read_args *ap)
 	unp = VTOUNIONFS(ap->a_vp);
 	tvp = (unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp);
 
-	error = VOP_READ(tvp, ap->a_uio, ap->a_ioflag, ap->a_cred);
+	error = UNIONFS_FORWARD(ap->a_vp, tvp, VOP_READ(tvp, ap->a_uio, ap->a_ioflag, ap->a_cred));
 
 	/* UNIONFS_INTERNAL_DEBUG("unionfs_read: leave (%d)\n", error); */
 
@@ -1162,7 +1228,7 @@ unionfs_write(struct vop_write_args *ap)
 	unp = VTOUNIONFS(ap->a_vp);
 	tvp = (unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp);
 
-	unionfs_forward_vop_start(tvp, &lkflags);
+	unionfs_forward_vop_start(ap->a_vp, tvp, &lkflags);
 	error = VOP_WRITE(tvp, ap->a_uio, ap->a_ioflag, ap->a_cred);
 	unionfs_forward_vop_finish(ap->a_vp, tvp, lkflags);
 
@@ -1175,7 +1241,6 @@ static int
 unionfs_ioctl(struct vop_ioctl_args *ap)
 {
 	struct unionfs_node *unp;
-	struct unionfs_node_status *unsp;
 	struct vnode   *ovp;
 	int error;
 
@@ -1185,9 +1250,14 @@ unionfs_ioctl(struct vop_ioctl_args *ap)
 
 	vn_lock(ap->a_vp, LK_EXCLUSIVE | LK_RETRY);
 	unp = VTOUNIONFS(ap->a_vp);
-	unionfs_get_node_status(unp, ap->a_td, &unsp);
-	ovp = (unsp->uns_upper_opencnt ? unp->un_uppervp : unp->un_lowervp);
-	unionfs_tryrem_node_status(unp, unsp);
+	if (unp == NULL) {
+		VOP_UNLOCK(ap->a_vp);
+		return (ENOENT);
+	}
+	/* Match read/write routing, including inherited descriptors. */
+	ovp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
+	if (ovp != NULL)
+		vref(ovp);
 	VOP_UNLOCK(ap->a_vp);
 
 	if (ovp == NULL)
@@ -1196,6 +1266,7 @@ unionfs_ioctl(struct vop_ioctl_args *ap)
 	error = VOP_IOCTL(ovp, ap->a_command, ap->a_data, ap->a_fflag,
 	    ap->a_cred, ap->a_td);
 
+	vrele_defer(ovp);
 	UNIONFS_INTERNAL_DEBUG("unionfs_ioctl: leave (%d)\n", error);
 
 	return (error);
@@ -1205,166 +1276,101 @@ static int
 unionfs_poll(struct vop_poll_args *ap)
 {
 	struct unionfs_node *unp;
-	struct unionfs_node_status *unsp;
 	struct vnode *ovp;
+	int events;
 
 	KASSERT_UNIONFS_VNODE(ap->a_vp);
 
 	vn_lock(ap->a_vp, LK_EXCLUSIVE | LK_RETRY);
 	unp = VTOUNIONFS(ap->a_vp);
-	unionfs_get_node_status(unp, ap->a_td, &unsp);
-	ovp = (unsp->uns_upper_opencnt ? unp->un_uppervp : unp->un_lowervp);
-	unionfs_tryrem_node_status(unp, unsp);
+	if (unp == NULL) {
+		VOP_UNLOCK(ap->a_vp);
+		return (POLLNVAL);
+	}
+	/* Match read/write routing, including inherited descriptors. */
+	ovp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
+	if (ovp != NULL)
+		vref(ovp);
 	VOP_UNLOCK(ap->a_vp);
 
 	if (ovp == NULL)
-		return (EBADF);
+		return (POLLNVAL);
 
-	return (VOP_POLL(ovp, ap->a_events, ap->a_cred, ap->a_td));
+	events = VOP_POLL(ovp, ap->a_events, ap->a_cred, ap->a_td);
+	vrele_defer(ovp);
+	return (events);
 }
 
 static int
 unionfs_fsync(struct vop_fsync_args *ap)
 {
 	struct unionfs_node *unp;
-	struct unionfs_node_status *unsp;
 	struct vnode *ovp;
-	enum unionfs_lkupgrade lkstatus;
-	int error, lkflags;
 
 	KASSERT_UNIONFS_VNODE(ap->a_vp);
+	ASSERT_VOP_LOCKED(ap->a_vp, __func__);
 
 	unp = VTOUNIONFS(ap->a_vp);
-	lkstatus = unionfs_upgrade_lock(ap->a_vp);
-	if (lkstatus == UNIONFS_LKUPGRADE_DOOMED) {
-		unionfs_downgrade_lock(ap->a_vp, lkstatus);
+	if (unp == NULL)
 		return (ENOENT);
-	}
-	unionfs_get_node_status(unp, ap->a_td, &unsp);
-	ovp = (unsp->uns_upper_opencnt ? unp->un_uppervp : unp->un_lowervp);
-	unionfs_tryrem_node_status(unp, unsp);
-
-	unionfs_downgrade_lock(ap->a_vp, lkstatus);
-
+	/* fsync must follow the same current backing as read and write. */
+	ovp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
 	if (ovp == NULL)
 		return (EBADF);
 
-	unionfs_forward_vop_start(ovp, &lkflags);
-	error = VOP_FSYNC(ovp, ap->a_waitfor, ap->a_td);
-	unionfs_forward_vop_finish(ap->a_vp, ovp, lkflags);
-
-	return (error);
+	return (UNIONFS_FORWARD(ap->a_vp, ovp,
+	    VOP_FSYNC(ovp, ap->a_waitfor, ap->a_td)));
 }
 
 static int
 unionfs_remove(struct vop_remove_args *ap)
 {
-	char	       *path;
-	struct unionfs_node *dunp;
 	struct unionfs_node *unp;
 	struct unionfs_mount *ump;
-	struct vnode   *udvp;
-	struct vnode   *uvp;
-	struct vnode   *lvp;
-	struct componentname *cnp;
-	struct thread  *td;
-	int		error;
-	int		pathlen;
+	struct unionfs_upper_op op;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_remove: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_dvp);
-	KASSERT_UNIONFS_VNODE(ap->a_vp);
-
-	error = 0;
-	dunp = VTOUNIONFS(ap->a_dvp);
-	udvp = dunp->un_uppervp;
-	cnp = ap->a_cnp;
-	td = curthread;
-
-	ump = MOUNTTOUNIONFSMOUNT(ap->a_vp->v_mount);
-	unp = VTOUNIONFS(ap->a_vp);
-	uvp = unp->un_uppervp;
-	lvp = unp->un_lowervp;
-	path = unp->un_path;
-	pathlen = unp->un_pathlen;
-
-	if (udvp == NULL)
+	if ((ap->a_dvp->v_mount->mnt_flag & MNT_RDONLY) != 0)
 		return (EROFS);
-
-	if (uvp != NULL) {
-		int udvp_lkflags, uvp_lkflags;
-		if (ump == NULL || ump->um_whitemode == UNIONFS_WHITE_ALWAYS ||
-		    lvp != NULL)
-			cnp->cn_flags |= DOWHITEOUT;
-		unionfs_forward_vop_start_pair(udvp, &udvp_lkflags,
-		    uvp, &uvp_lkflags);
-		error = VOP_REMOVE(udvp, uvp, cnp);
-		unionfs_forward_vop_finish_pair(ap->a_dvp, udvp, udvp_lkflags,
-		    ap->a_vp, uvp, uvp_lkflags);
-	} else if (lvp != NULL) {
-		error = unionfs_mkwhiteout(ap->a_dvp, ap->a_vp, cnp, td,
-		    path, pathlen);
-	}
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_remove: leave (%d)\n", error);
-
+	unp = VTOUNIONFS(ap->a_vp);
+	if (unp->un_uppervp == NULL)
+		return (unionfs_mkwhiteout(ap->a_dvp, ap->a_vp, ap->a_cnp,
+		    curthread, ap->a_cnp->cn_nameptr, ap->a_cnp->cn_namelen));
+	ump = MOUNTTOUNIONFSMOUNT(ap->a_vp->v_mount);
+	if (ump->um_whitemode == UNIONFS_WHITE_ALWAYS || unp->un_lowervp != NULL)
+		ap->a_cnp->cn_flags |= DOWHITEOUT;
+	error = unionfs_upper_start(ap->a_dvp, ap->a_vp, ap->a_cnp, DELETE, &op);
+	if (error != 0)
+		return (error);
+	error = VOP_REMOVE(op.parent, op.found, &op.cn);
+	unionfs_upper_finish(&op);
 	return (error);
 }
 
 static int
 unionfs_link(struct vop_link_args *ap)
 {
-	struct unionfs_node *dunp;
 	struct unionfs_node *unp;
-	struct vnode   *udvp;
-	struct vnode   *uvp;
-	struct componentname *cnp;
-	struct thread  *td;
-	int		error;
+	struct unionfs_upper_op op;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_link: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_tdvp);
-	KASSERT_UNIONFS_VNODE(ap->a_vp);
-
-	error = 0;
-	dunp = VTOUNIONFS(ap->a_tdvp);
-	unp = NULL;
-	udvp = dunp->un_uppervp;
-	uvp = NULL;
-	cnp = ap->a_cnp;
-	td = curthread;
-
-	if (udvp == NULL)
+	if ((ap->a_tdvp->v_mount->mnt_flag & MNT_RDONLY) != 0)
 		return (EROFS);
-
 	unp = VTOUNIONFS(ap->a_vp);
-
 	if (unp->un_uppervp == NULL) {
 		if (ap->a_vp->v_type != VREG)
 			return (EOPNOTSUPP);
-
 		VOP_UNLOCK(ap->a_tdvp);
-		error = unionfs_copyfile(ap->a_vp, 1, cnp->cn_cred, td);
-		vn_lock(ap->a_tdvp, LK_EXCLUSIVE | LK_RETRY);
-		if (error == 0)
-			error = ERELOOKUP;
+		error = unionfs_copyfile(ap->a_vp, 1, ap->a_cnp->cn_cred, curthread);
+		vn_lock_pair(ap->a_vp, true, LK_EXCLUSIVE,
+		    ap->a_tdvp, false, LK_EXCLUSIVE);
+		return (error != 0 ? error : ERELOOKUP);
+	}
+	error = unionfs_upper_start(ap->a_tdvp, ap->a_vp, ap->a_cnp, CREATE, &op);
+	if (error != 0)
 		return (error);
-	}
-	uvp = unp->un_uppervp;
-
-	if (error == 0) {
-		int udvp_lkflags, uvp_lkflags;
-		unionfs_forward_vop_start_pair(udvp, &udvp_lkflags,
-		    uvp, &uvp_lkflags);
-		error = VOP_LINK(udvp, uvp, cnp);
-		unionfs_forward_vop_finish_pair(ap->a_tdvp, udvp, udvp_lkflags,
-		    ap->a_vp, uvp, uvp_lkflags);
-	}
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_link: leave (%d)\n", error);
-
+	error = VOP_LINK(op.parent, op.source, &op.cn);
+	unionfs_upper_finish(&op);
 	return (error);
 }
 
@@ -1386,6 +1392,8 @@ unionfs_rename(struct vop_rename_args *ap)
 	struct vnode   *rtvp;
 
 	struct unionfs_node *unp;
+	struct vnode *found;
+	struct nameidata nd;
 	int		error;
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_rename: enter\n");
@@ -1402,6 +1410,13 @@ unionfs_rename(struct vop_rename_args *ap)
 	rfvp = fvp;
 	rtdvp = tdvp;
 	rtvp = tvp;
+
+	/* Backing mounts can be writable even when this unionfs is not. */
+	if (((fdvp->v_mount->mnt_flag | tdvp->v_mount->mnt_flag) &
+	    MNT_RDONLY) != 0) {
+		error = EROFS;
+		goto unionfs_rename_abort;
+	}
 
 	/* check for cross device rename */
 	if (fvp->v_mount != tdvp->v_mount ||
@@ -1586,50 +1601,80 @@ unionfs_rename(struct vop_rename_args *ap)
 	if (rfvp == rtvp)
 		goto unionfs_rename_abort;
 
-	error = VOP_RENAME(rfdvp, rfvp, fcnp, rtdvp, rtvp, tcnp, ap->a_flags);
-
+	/* Revalidate the destination after releasing the public vnode locks. */
+	unionfs_forward_pin(tdvp);
+	if (tvp != NULL && tvp != tdvp) {
+		unionfs_forward_pin(tvp);
+		VOP_UNLOCK(tvp);
+	}
+	VOP_UNLOCK(tdvp);
+	vn_lock(rtdvp, LK_EXCLUSIVE | LK_RETRY);
+	found = NULL;
+	NDPREINIT(&nd);
+	error = unionfs_relookup(rtdvp, &found, tcnp, &nd.ni_cnd, td,
+	    tcnp->cn_nameptr, tcnp->cn_namelen, RENAME);
+	if (error == 0 && found != rtvp)
+		error = ERELOOKUP;
 	if (error == 0) {
-		if (rtvp != NULL && rtvp->v_type == VDIR)
-			cache_purge(tdvp);
-		if (fvp->v_type == VDIR && fdvp != tdvp)
+		/*
+		 * VFS already holds the final upper mount's rename lock,
+		 * resolved through VOP_GETWRITEMOUNT().  Forward directly;
+		 * do not acquire another rename lock for each unionfs layer.
+		 * The native rename consumes its four backing references.
+		 */
+		if (rtvp != NULL)
+			vrele_defer(rtvp);
+		error = VOP_RENAME(rfdvp, rfvp, fcnp, rtdvp, found,
+		    &nd.ni_cnd, ap->a_flags);
+	} else {
+		if (found != NULL) {
+			if (found == rtdvp)
+				vrele_defer(found);
+			else
+				vput(found);
+		}
+		vput(rtdvp);
+		if (rtvp != NULL)
+			vrele_defer(rtvp);
+		vrele_defer(rfvp);
+		vrele_defer(rfdvp);
+	}
+	if (tvp != NULL && tvp != tdvp) {
+		vn_lock_pair(tdvp, false, LK_EXCLUSIVE, tvp, false, LK_EXCLUSIVE);
+		unionfs_forward_unpin(tvp);
+	} else
+		vn_lock(tdvp, LK_EXCLUSIVE | LK_RETRY);
+	unionfs_forward_unpin(tdvp);
+	if (error == 0) {
+		cache_purge(tdvp);
+		if (fdvp != tdvp && fvp->v_type == VDIR)
 			cache_purge(fdvp);
 	}
-
-	if (tdvp != rtdvp)
-		vrele(tdvp);
-	if (tvp != rtvp && tvp != NULL) {
-		if (rtvp == NULL)
-			vput(tvp);
-		else
-			vrele(tvp);
-	}
-	if (fdvp != rfdvp)
-		vrele(fdvp);
-	if (fvp != rfvp)
-		vrele(fvp);
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_rename: leave (%d)\n", error);
-
-	return (error);
+	/* Backing references were consumed; the common exit drops union refs. */
+	rfdvp = fdvp;
+	rfvp = fvp;
+	rtdvp = tdvp;
+	rtvp = tvp;
+	goto unionfs_rename_abort;
 
 unionfs_rename_abort:
 	vput(tdvp);
 	if (tdvp != rtdvp)
-		vrele(rtdvp);
+		vrele_defer(rtdvp);
 	if (tvp != NULL) {
 		if (tdvp != tvp)
 			vput(tvp);
 		else
-			vrele(tvp);
+			vrele_defer(tvp);
 	}
 	if (tvp != rtvp && rtvp != NULL)
-		vrele(rtvp);
+		vrele_defer(rtvp);
 	if (fdvp != rfdvp)
-		vrele(rfdvp);
+		vrele_defer(rfdvp);
 	if (fvp != rfvp)
-		vrele(rfvp);
-	vrele(fdvp);
-	vrele(fvp);
+		vrele_defer(rfvp);
+	vrele_defer(fdvp);
+	vrele_defer(fvp);
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_rename: leave (%d)\n", error);
 
@@ -1639,205 +1684,105 @@ unionfs_rename_abort:
 static int
 unionfs_mkdir(struct vop_mkdir_args *ap)
 {
-	struct unionfs_node *dunp;
-	struct componentname *cnp;
-	struct vnode   *dvp;
-	struct vnode   *udvp;
-	struct vnode   *uvp;
-	struct vattr	va;
-	int		error;
-	int		lkflags;
+	struct unionfs_upper_op op;
+	struct vnode *vp;
+	struct vattr va;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_mkdir: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_dvp);
-
-	error = EROFS;
-	dvp = ap->a_dvp;
-	dunp = VTOUNIONFS(dvp);
-	cnp = ap->a_cnp;
-	lkflags = cnp->cn_lkflags;
-	udvp = dunp->un_uppervp;
-
-	if (udvp != NULL) {
-		/* check opaque */
-		if (!(cnp->cn_flags & ISWHITEOUT)) {
-			error = VOP_GETATTR(udvp, &va, cnp->cn_cred);
-			if (error != 0)
-				goto unionfs_mkdir_cleanup;
-			if ((va.va_flags & OPAQUE) != 0)
-				cnp->cn_flags |= ISWHITEOUT;
-		}
-
-		int udvp_lkflags;
-		bool uvp_created = false;
-		unionfs_forward_vop_start(udvp, &udvp_lkflags);
-		error = VOP_MKDIR(udvp, &uvp, cnp, ap->a_vap);
-		if (error == 0)
-			uvp_created = true;
-		if (__predict_false(unionfs_forward_vop_finish(dvp, udvp,
-		    udvp_lkflags)) && error == 0)
-			error = ENOENT;
-		if (error == 0) {
-			VOP_UNLOCK(uvp);
-			cnp->cn_lkflags = LK_EXCLUSIVE;
-			error = unionfs_nodeget(dvp->v_mount, uvp, NULL,
-						dvp, ap->a_vpp, cnp);
-			vrele(uvp);
-			cnp->cn_lkflags = lkflags;
-		} else if (uvp_created)
-			vput(uvp);
+	*ap->a_vpp = NULL;
+	error = unionfs_upper_start(ap->a_dvp, NULL, ap->a_cnp, CREATE, &op);
+	if (error != 0)
+		return (error);
+	vp = NULL;
+	if ((op.cn.cn_flags & ISWHITEOUT) == 0) {
+		error = VOP_GETATTR(op.parent, &va, op.cn.cn_cred);
+		if (error == 0 && (va.va_flags & OPAQUE) != 0)
+			op.cn.cn_flags |= ISWHITEOUT;
 	}
-
-unionfs_mkdir_cleanup:
-	UNIONFS_INTERNAL_DEBUG("unionfs_mkdir: leave (%d)\n", error);
-
+	if (error == 0)
+		error = VOP_MKDIR(op.parent, &vp, &op.cn, ap->a_vap);
+	if (vp != NULL)
+		VOP_UNLOCK(vp);
+	unionfs_upper_finish(&op);
+	if (error == 0 && VN_IS_DOOMED(ap->a_dvp))
+		error = ENOENT;
+	if (error == 0)
+		error = unionfs_nodeget(ap->a_dvp->v_mount, vp, NULL,
+		    ap->a_dvp, ap->a_vpp, ap->a_cnp, false);
+	if (vp != NULL)
+		vrele_defer(vp);
 	return (error);
 }
 
 static int
 unionfs_rmdir(struct vop_rmdir_args *ap)
 {
-	struct unionfs_node *dunp;
 	struct unionfs_node *unp;
 	struct unionfs_mount *ump;
-	struct componentname *cnp;
-	struct thread  *td;
-	struct vnode   *udvp;
-	struct vnode   *uvp;
-	struct vnode   *lvp;
-	int		error;
+	struct unionfs_upper_op op;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_rmdir: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_dvp);
-	KASSERT_UNIONFS_VNODE(ap->a_vp);
-
-	error = 0;
-	dunp = VTOUNIONFS(ap->a_dvp);
-	unp = VTOUNIONFS(ap->a_vp);
-	cnp = ap->a_cnp;
-	td = curthread;
-	udvp = dunp->un_uppervp;
-	uvp = unp->un_uppervp;
-	lvp = unp->un_lowervp;
-
-	if (udvp == NULL)
+	if ((ap->a_dvp->v_mount->mnt_flag & MNT_RDONLY) != 0)
 		return (EROFS);
-
-	if (udvp == uvp)
-		return (EOPNOTSUPP);
-
-	if (uvp != NULL) {
-		if (lvp != NULL) {
-			/*
-			 * We need to keep dvp and vp's upper vnodes locked
-			 * going into the VOP_RMDIR() call, but the empty
-			 * directory check also requires the lower vnode lock.
-			 * For this third, cross-filesystem lock we use a
-			 * similar approach taken by various FS' VOP_RENAME
-			 * implementations (which require 2-4 vnode locks).
-			 * First we attempt a NOWAIT acquisition, then if
-			 * that fails we drops the other two vnode locks,
-			 * acquire lvp's lock in the normal fashion to reduce
-			 * the likelihood of spinning on it in the future,
-			 * then drop, reacquire the other locks, and return
-			 * ERELOOKUP to re-drive the lookup in case the dvp->
-			 * vp relationship has changed.
-			 */
-			if (vn_lock(lvp, LK_SHARED | LK_NOWAIT) != 0) {
-				VOP_UNLOCK(ap->a_vp);
-				VOP_UNLOCK(ap->a_dvp);
-				vn_lock(lvp, LK_SHARED | LK_RETRY);
-				VOP_UNLOCK(lvp);
-				vn_lock(ap->a_dvp, LK_EXCLUSIVE | LK_RETRY);
-				vn_lock(ap->a_vp, LK_EXCLUSIVE | LK_RETRY);
-				return (ERELOOKUP);
-			}
-			error = unionfs_check_rmdir(ap->a_vp, cnp->cn_cred, td);
-			/*
-			 * It's possible for a direct operation on the lower FS
-			 * to make the lower directory non-empty after we drop
-			 * the lock, but it's also possible for the upper-layer
-			 * VOP_RMDIR to relock udvp/uvp which would lead to
-			 * LOR if we kept lvp locked across that call.
-			 */
-			VOP_UNLOCK(lvp);
-			if (error != 0)
-				return (error);
-		}
-		ump = MOUNTTOUNIONFSMOUNT(ap->a_vp->v_mount);
-		if (ump->um_whitemode == UNIONFS_WHITE_ALWAYS || lvp != NULL)
-			cnp->cn_flags |= (DOWHITEOUT | IGNOREWHITEOUT);
-		int udvp_lkflags, uvp_lkflags;
-		unionfs_forward_vop_start_pair(udvp, &udvp_lkflags,
-		    uvp, &uvp_lkflags);
-		error = VOP_RMDIR(udvp, uvp, cnp);
-		unionfs_forward_vop_finish_pair(ap->a_dvp, udvp, udvp_lkflags,
-		    ap->a_vp, uvp, uvp_lkflags);
-	} else if (lvp != NULL) {
-		error = unionfs_mkwhiteout(ap->a_dvp, ap->a_vp, cnp, td,
-		    unp->un_path, unp->un_pathlen);
+	unp = VTOUNIONFS(ap->a_vp);
+	if (unp->un_uppervp == NULL)
+		return (unionfs_mkwhiteout(ap->a_dvp, ap->a_vp, ap->a_cnp,
+		    curthread, ap->a_cnp->cn_nameptr, ap->a_cnp->cn_namelen));
+	if (unp->un_lowervp != NULL) {
+		VOP_UNLOCK(ap->a_dvp);
+		error = unionfs_check_rmdir(ap->a_vp, ap->a_cnp->cn_cred, curthread);
+		vn_lock_pair(ap->a_vp, true, LK_EXCLUSIVE,
+		    ap->a_dvp, false, LK_EXCLUSIVE);
+		if (error != 0)
+			return (error);
+		if (VN_IS_DOOMED(ap->a_dvp) || VN_IS_DOOMED(ap->a_vp))
+			return (ENOENT);
 	}
-
+	unp = VTOUNIONFS(ap->a_vp);
+	ump = MOUNTTOUNIONFSMOUNT(ap->a_vp->v_mount);
+	if (ump->um_whitemode == UNIONFS_WHITE_ALWAYS || unp->un_lowervp != NULL)
+		ap->a_cnp->cn_flags |= DOWHITEOUT | IGNOREWHITEOUT;
+	error = unionfs_upper_start(ap->a_dvp, ap->a_vp, ap->a_cnp, DELETE, &op);
+	if (error != 0)
+		return (error);
+	op.cn.cn_flags |= ap->a_cnp->cn_flags & IGNOREWHITEOUT;
+	error = VOP_RMDIR(op.parent, op.found, &op.cn);
+	unionfs_upper_finish(&op);
 	if (error == 0) {
 		cache_purge(ap->a_dvp);
 		cache_purge(ap->a_vp);
 	}
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_rmdir: leave (%d)\n", error);
-
 	return (error);
 }
 
 static int
 unionfs_symlink(struct vop_symlink_args *ap)
 {
-	struct unionfs_node *dunp;
-	struct componentname *cnp;
-	struct vnode   *udvp;
-	struct vnode   *uvp;
-	int		error;
-	int		lkflags;
+	struct unionfs_upper_op op;
+	struct vnode *vp;
+	int error;
 
-	UNIONFS_INTERNAL_DEBUG("unionfs_symlink: enter\n");
-
-	KASSERT_UNIONFS_VNODE(ap->a_dvp);
-
-	error = EROFS;
-	dunp = VTOUNIONFS(ap->a_dvp);
-	cnp = ap->a_cnp;
-	lkflags = cnp->cn_lkflags;
-	udvp = dunp->un_uppervp;
-
-	if (udvp != NULL) {
-		int udvp_lkflags;
-		bool uvp_created = false;
-		unionfs_forward_vop_start(udvp, &udvp_lkflags);
-		error = VOP_SYMLINK(udvp, &uvp, cnp, ap->a_vap, ap->a_target);
-		if (error == 0)
-			uvp_created = true;
-		if (__predict_false(unionfs_forward_vop_finish(ap->a_dvp, udvp,
-		    udvp_lkflags)) && error == 0)
-			error = ENOENT;
-		if (error == 0) {
-			VOP_UNLOCK(uvp);
-			cnp->cn_lkflags = LK_EXCLUSIVE;
-			error = unionfs_nodeget(ap->a_dvp->v_mount, uvp, NULL,
-						ap->a_dvp, ap->a_vpp, cnp);
-			vrele(uvp);
-			cnp->cn_lkflags = lkflags;
-		} else if (uvp_created)
-			vput(uvp);
-	}
-
-	UNIONFS_INTERNAL_DEBUG("unionfs_symlink: leave (%d)\n", error);
-
+	*ap->a_vpp = NULL;
+	error = unionfs_upper_start(ap->a_dvp, NULL, ap->a_cnp, CREATE, &op);
+	if (error != 0)
+		return (error);
+	vp = NULL;
+	error = VOP_SYMLINK(op.parent, &vp, &op.cn, ap->a_vap, ap->a_target);
+	if (vp != NULL)
+		VOP_UNLOCK(vp);
+	unionfs_upper_finish(&op);
+	if (error == 0 && VN_IS_DOOMED(ap->a_dvp))
+		error = ENOENT;
+	if (error == 0)
+		error = unionfs_nodeget(ap->a_dvp->v_mount, vp, NULL,
+		    ap->a_dvp, ap->a_vpp, ap->a_cnp, false);
+	if (vp != NULL)
+		vrele_defer(vp);
 	return (error);
 }
 
 static int
-unionfs_readdir(struct vop_readdir_args *ap)
+unionfs_readdir_impl(struct vop_readdir_args *ap)
 {
 	struct unionfs_node *unp;
 	struct unionfs_node_status *unsp;
@@ -1899,7 +1844,7 @@ unionfs_readdir(struct vop_readdir_args *ap)
 
 	/* check opaque */
 	if (uvp != NULL && lvp != NULL) {
-		if ((error = VOP_GETATTR(uvp, &va, ap->a_cred)) != 0)
+		if ((error = UNIONFS_FORWARD(ap->a_vp, uvp, VOP_GETATTR(uvp, &va, ap->a_cred))) != 0)
 			goto unionfs_readdir_exit;
 		if (va.va_flags & OPAQUE)
 			lvp = NULL;
@@ -1907,7 +1852,7 @@ unionfs_readdir(struct vop_readdir_args *ap)
 
 	/* upper only */
 	if (uvp != NULL && lvp == NULL) {
-		unionfs_forward_vop_start(uvp, &lkflags);
+		unionfs_forward_vop_start(vp, uvp, &lkflags);
 		error = VOP_READDIR(uvp, uio, ap->a_cred, ap->a_eofflag,
 		    ap->a_ncookies, ap->a_cookies);
 		if (unionfs_forward_vop_finish(vp, uvp, lkflags))
@@ -1920,7 +1865,7 @@ unionfs_readdir(struct vop_readdir_args *ap)
 
 	/* lower only */
 	if (uvp == NULL && lvp != NULL) {
-		unionfs_forward_vop_start(lvp, &lkflags);
+		unionfs_forward_vop_start(vp, lvp, &lkflags);
 		error = VOP_READDIR(lvp, uio, ap->a_cred, ap->a_eofflag,
 		    ap->a_ncookies, ap->a_cookies);
 		if (unionfs_forward_vop_finish(vp, lvp, lkflags))
@@ -1942,7 +1887,7 @@ unionfs_readdir(struct vop_readdir_args *ap)
 
 	if (unsp->uns_readdir_status == 0) {
 		/* read upper */
-		unionfs_forward_vop_start(uvp, &lkflags);
+		unionfs_forward_vop_start(vp, uvp, &lkflags);
 		error = VOP_READDIR(uvp, uio, ap->a_cred, &eofflag,
 				    ap->a_ncookies, ap->a_cookies);
 		if (unionfs_forward_vop_finish(vp, uvp, lkflags) && error == 0)
@@ -2044,6 +1989,28 @@ unionfs_readdir_exit:
 }
 
 static int
+unionfs_readdir(struct vop_readdir_args *ap)
+{
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_readdir_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
+	return (error);
+}
+
+static int
 unionfs_readlink(struct vop_readlink_args *ap)
 {
 	struct unionfs_node *unp;
@@ -2057,7 +2024,8 @@ unionfs_readlink(struct vop_readlink_args *ap)
 	unp = VTOUNIONFS(ap->a_vp);
 	vp = (unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp);
 
-	error = VOP_READLINK(vp, ap->a_uio, ap->a_cred);
+	error = UNIONFS_FORWARD(ap->a_vp, vp,
+	    VOP_READLINK(vp, ap->a_uio, ap->a_cred));
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_readlink: leave (%d)\n", error);
 
@@ -2207,118 +2175,116 @@ unionfs_print(struct vop_print_args *ap)
 	return (0);
 }
 
+/*
+ * Regular files expose a backing VM object.  Locking only the union vnode
+ * does not protect that object's vnode when exec enters the vnode pager.
+ * Keep both regular-file backings locked until the last private unlock:
+ * an already open lower descriptor can still select the lower object after
+ * copy-up.  FIFOs also retain their native locks for non-sleeping writecount
+ * propagation.  Sockets retain native locks before UNP callbacks, which
+ * must not sleep while the caller holds socket mutexes.  Directories retain
+ * private locks and forward individual VOPs.
+ *
+ * Backing locks are only tried with the private lock held.  On contention,
+ * pin the backing reference, release the private lock, wait, and restart.
+ * A recursive private acquisition does not acquire another backing lease.
+ */
+void
+unionfs_backing_unlock(struct vnode *vp)
+{
+	struct unionfs_node *unp;
+	struct vnode *lvp, *uvp;
+
+	unp = VTOUNIONFS(vp);
+	if ((vp->v_type != VREG && vp->v_type != VFIFO &&
+	    vp->v_type != VSOCK) || unp == NULL)
+		return;
+	lvp = unp->un_lowervp;
+	uvp = unp->un_uppervp;
+	if (uvp != NULL && (lvp == NULL ||
+	    uvp->v_vnlock != lvp->v_vnlock)) {
+		ASSERT_VOP_ELOCKED(uvp, __func__);
+		VOP_UNLOCK(uvp);
+	}
+	if (lvp != NULL) {
+		ASSERT_VOP_ELOCKED(lvp, __func__);
+		VOP_UNLOCK(lvp);
+	}
+}
+
 static int
 unionfs_lock(struct vop_lock1_args *ap)
 {
+	struct vop_lock1_args args;
 	struct unionfs_node *unp;
-	struct vnode   *vp;
-	struct vnode   *tvp;
-	int		error;
-	int		flags;
-	bool		lvp_locked;
+	struct vnode *vp, *lvp, *uvp, *waitvp;
+	int error, op;
 
-	error = 0;
-	flags = ap->a_flags;
 	vp = ap->a_vp;
-
-	if (LK_RELEASE == (flags & LK_TYPE_MASK) || !(flags & LK_TYPE_MASK))
-		return (VOP_UNLOCK_FLAGS(vp, flags | LK_RELEASE));
-
-unionfs_lock_restart:
-	/*
-	 * We currently need the interlock here to ensure we can safely
-	 * access the unionfs vnode's private data.  We may be able to
-	 * eliminate this extra locking by instead using vfs_smr_enter()
-	 * and vn_load_v_data_smr() here in conjunction with an SMR UMA
-	 * zone for unionfs nodes.
-	 */
-	if ((flags & LK_INTERLOCK) == 0)
-		VI_LOCK(vp);
-	else
-		flags &= ~LK_INTERLOCK;
-
-	unp = VTOUNIONFS(vp);
-	if (unp == NULL) {
-		VI_UNLOCK(vp);
-		ap->a_flags = flags;
-		return (vop_stdlock(ap));
-	}
-
-	if (unp->un_uppervp != NULL) {
-		tvp = unp->un_uppervp;
-		lvp_locked = false;
-	} else {
-		tvp = unp->un_lowervp;
-		lvp_locked = true;
-	}
-
-	vholdnz(tvp);
-	VI_UNLOCK(vp);
-	error = VOP_LOCK(tvp, flags);
-	if (error == 0 && (lvp_locked || VTOUNIONFS(vp) == NULL)) {
-		/*
-		 * After dropping the interlock above, there exists a window
-		 * in which another thread may acquire the lower vnode lock
-		 * and then either doom the unionfs vnode or create an upper
-		 * vnode.  In either case, we will effectively be holding the
-		 * wrong lock, so we must drop the lower vnode lock and
-		 * restart the lock operation.
-		 *
-		 * If unp is not already NULL, we assume that we can safely
-		 * access it because we currently hold lvp's lock.
-		 * unionfs_noderem() acquires lvp's lock before freeing
-		 * the vnode private data, ensuring it can't be concurrently
-		 * freed while we are using it here.  Likewise,
-		 * unionfs_node_update() acquires lvp's lock before installing
-		 * an upper vnode.  Without those guarantees, we would need to
-		 * reacquire the vnode interlock here.
-		 * Note that unionfs_noderem() doesn't acquire lvp's lock if
-		 * this is the root vnode, but the root vnode should always
-		 * have an upper vnode and therefore we should never use its
-		 * lower vnode lock here.
-		 */
+	VNASSERT(vp->v_vnlock == &vp->v_lock, vp,
+	    ("%s: changed vnode lock", __func__));
+	args = *ap;
+	op = args.a_flags & LK_TYPE_MASK;
+	for (;;) {
+		error = vop_stdlock(&args);
+		/* lockmgr consumes LK_INTERLOCK, including on failure. */
+		args.a_flags &= ~LK_INTERLOCK;
+		if (error != 0)
+			return (error);
+		VNASSERT((vp->v_lock.lock_object.lo_flags & LK_NOSHARE) != 0,
+		    vp, ("%s: shared private lock enabled", __func__));
+		/* unionfs never enables shared private locks. */
+		if (op != LK_SHARED && op != LK_EXCLUSIVE)
+			return (0);
+		if (lockmgr_recursed(&vp->v_lock))
+			return (0);
 		unp = VTOUNIONFS(vp);
-		if (unp == NULL || unp->un_uppervp != NULL) {
-			VOP_UNLOCK(tvp);
-			vdrop(tvp);
-			/*
-			 * If we previously held the lock, the upgrade may
-			 * have temporarily dropped the lock, in which case
-			 * concurrent dooming or copy-up will necessitate
-			 * acquiring a different lock.  Since we never held
-			 * the new lock, LK_UPGRADE must be cleared here to
-			 * avoid triggering a lockmgr panic.
-			 */
-			if (flags & LK_UPGRADE)
-				flags = (flags & ~LK_TYPE_MASK) | LK_EXCLUSIVE;
-			VNASSERT((flags & LK_DOWNGRADE) == 0, vp,
-			    ("%s: vnode doomed during downgrade", __func__));
-			goto unionfs_lock_restart;
+		if ((vp->v_type != VREG && vp->v_type != VFIFO &&
+		    vp->v_type != VSOCK) || unp == NULL)
+			return (0);
+		lvp = unp->un_lowervp;
+		uvp = unp->un_uppervp;
+		waitvp = lvp;
+		if (lvp != NULL) {
+			error = VOP_LOCK(lvp,
+			    LK_EXCLUSIVE | LK_NOWAIT | LK_CANRECURSE);
+			if (error != 0)
+				goto retry;
 		}
+		if (uvp != NULL && (lvp == NULL ||
+		    uvp->v_vnlock != lvp->v_vnlock)) {
+			waitvp = uvp;
+			error = VOP_LOCK(uvp,
+			    LK_EXCLUSIVE | LK_NOWAIT | LK_CANRECURSE);
+			if (error != 0) {
+				if (lvp != NULL)
+					VOP_UNLOCK(lvp);
+				goto retry;
+			}
+		}
+		return (0);
+retry:
+		if ((args.a_flags & LK_NOWAIT) != 0) {
+			lockmgr_unlock(&vp->v_lock);
+			return (error);
+		}
+		vref(waitvp);
+		lockmgr_unlock(&vp->v_lock);
+		vn_lock(waitvp, LK_EXCLUSIVE | LK_RETRY | LK_CANRECURSE);
+		VOP_UNLOCK(waitvp);
+		vrele_defer(waitvp);
 	}
-	vdrop(tvp);
-
-	return (error);
 }
 
 static int
 unionfs_unlock(struct vop_unlock_args *ap)
 {
-	struct vnode   *vp;
-	struct vnode   *tvp;
-	struct unionfs_node *unp;
-
-	KASSERT_UNIONFS_VNODE(ap->a_vp);
+	struct vnode *vp;
 
 	vp = ap->a_vp;
-
-	unp = VTOUNIONFS(vp);
-	if (unp == NULL)
-		return (vop_stdunlock(ap));
-
-	tvp = (unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp);
-
-	return (VOP_UNLOCK(tvp));
+	if (!lockmgr_recursed(&vp->v_lock))
+		unionfs_backing_unlock(vp);
+	return (vop_stdunlock(ap));
 }
 
 static int
@@ -2332,7 +2298,7 @@ unionfs_pathconf(struct vop_pathconf_args *ap)
 	unp = VTOUNIONFS(ap->a_vp);
 	vp = (unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp);
 
-	return (VOP_PATHCONF(vp, ap->a_name, ap->a_retval));
+	return (UNIONFS_FORWARD(ap->a_vp, vp, VOP_PATHCONF(vp, ap->a_name, ap->a_retval)));
 }
 
 static int
@@ -2344,6 +2310,7 @@ unionfs_advlock(struct vop_advlock_args *ap)
 	struct vnode   *uvp;
 	struct thread  *td;
 	int error;
+	bool serial;
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_advlock: enter\n");
 
@@ -2352,8 +2319,12 @@ unionfs_advlock(struct vop_advlock_args *ap)
 	vp = ap->a_vp;
 	td = curthread;
 
+	serial = false;
 	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
-
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
+	if (error != 0)
+		goto unionfs_advlock_abort;
+	serial = true;
 	unp = VTOUNIONFS(ap->a_vp);
 	uvp = unp->un_uppervp;
 
@@ -2361,32 +2332,39 @@ unionfs_advlock(struct vop_advlock_args *ap)
 		error = unionfs_copyfile(ap->a_vp, 1, td->td_ucred, td);
 		if (error != 0)
 			goto unionfs_advlock_abort;
+		unp = VTOUNIONFS(vp);
 		uvp = unp->un_uppervp;
 
 		unionfs_get_node_status(unp, td, &unsp);
 		if (unsp->uns_lower_opencnt > 0) {
 			/* try reopen the vnode */
-			error = VOP_OPEN(uvp, unsp->uns_lower_openmode,
-				td->td_ucred, td, NULL);
+			error = UNIONFS_FORWARD(vp, uvp,
+			    VOP_OPEN(uvp, unsp->uns_lower_openmode, td->td_ucred, td, NULL));
 			if (error)
 				goto unionfs_advlock_abort;
 			unsp->uns_upper_opencnt++;
-			VOP_CLOSE(unp->un_lowervp, unsp->uns_lower_openmode,
-			    td->td_ucred, td);
+			UNIONFS_FORWARD(vp, unp->un_lowervp,
+			    VOP_CLOSE(unp->un_lowervp, unsp->uns_lower_openmode,
+			    td->td_ucred, td));
 			unsp->uns_lower_opencnt--;
 		} else
 			unionfs_tryrem_node_status(unp, unsp);
 	}
 
+	vref(uvp);
+	unionfs_clear_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
 	VOP_UNLOCK(vp);
 
 	error = VOP_ADVLOCK(uvp, ap->a_id, ap->a_op, ap->a_fl, ap->a_flags);
 
+	vrele_defer(uvp);
 	UNIONFS_INTERNAL_DEBUG("unionfs_advlock: leave (%d)\n", error);
 
 	return error;
 
 unionfs_advlock_abort:
+	if (serial)
+		unionfs_clear_in_progress_flag(vp, UNIONFS_OPEN_IN_PROGRESS);
 	VOP_UNLOCK(vp);
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_advlock: leave (%d)\n", error);
@@ -2398,22 +2376,21 @@ static int
 unionfs_strategy(struct vop_strategy_args *ap)
 {
 	struct unionfs_node *unp;
-	struct vnode   *vp;
+	struct vnode *vp;
+	int error;
 
-	KASSERT_UNIONFS_VNODE(ap->a_vp);
-
+	VI_LOCK(ap->a_vp);
 	unp = VTOUNIONFS(ap->a_vp);
-	vp = (unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp);
-
-#ifdef DIAGNOSTIC
-	if (vp == NULL)
-		panic("unionfs_strategy: nullvp");
-
-	if (ap->a_bp->b_iocmd == BIO_WRITE && vp == unp->un_lowervp)
-		panic("unionfs_strategy: writing to lowervp");
-#endif
-
-	return (VOP_STRATEGY(vp, ap->a_bp));
+	if (unp == NULL) {
+		VI_UNLOCK(ap->a_vp);
+		return (EIO);
+	}
+	vp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
+	vholdnz(vp);
+	VI_UNLOCK(ap->a_vp);
+	error = VOP_STRATEGY(vp, ap->a_bp);
+	vdrop(vp);
+	return (error);
 }
 
 static int
@@ -2430,7 +2407,7 @@ unionfs_getacl(struct vop_getacl_args *ap)
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_getacl: enter\n");
 
-	error = VOP_GETACL(vp, ap->a_type, ap->a_aclp, ap->a_cred, ap->a_td);
+	error = UNIONFS_FORWARD(ap->a_vp, vp, VOP_GETACL(vp, ap->a_type, ap->a_aclp, ap->a_cred, ap->a_td));
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_getacl: leave (%d)\n", error);
 
@@ -2462,12 +2439,13 @@ unionfs_setacl(struct vop_setacl_args *ap)
 	if (uvp == NULL && lvp->v_type == VREG) {
 		if ((error = unionfs_copyfile(ap->a_vp, 1, ap->a_cred, td)) != 0)
 			return (error);
+		unp = VTOUNIONFS(ap->a_vp);
 		uvp = unp->un_uppervp;
 	}
 
 	if (uvp != NULL) {
 		int lkflags;
-		unionfs_forward_vop_start(uvp, &lkflags);
+		unionfs_forward_vop_start(ap->a_vp, uvp, &lkflags);
 		error = VOP_SETACL(uvp, ap->a_type, ap->a_aclp, ap->a_cred, td);
 		unionfs_forward_vop_finish(ap->a_vp, uvp, lkflags);
 	}
@@ -2491,15 +2469,28 @@ unionfs_aclcheck(struct vop_aclcheck_args *ap)
 	unp = VTOUNIONFS(ap->a_vp);
 	vp = (unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp);
 
-	error = VOP_ACLCHECK(vp, ap->a_type, ap->a_aclp, ap->a_cred, ap->a_td);
+	error = UNIONFS_FORWARD(ap->a_vp, vp, VOP_ACLCHECK(vp, ap->a_type, ap->a_aclp, ap->a_cred, ap->a_td));
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_aclcheck: leave (%d)\n", error);
 
 	return (error);
 }
 
+/* The cache reads un_flag under the interlock without taking this lock. */
+static void
+unionfs_extattr_flags(struct vnode *vp, unsigned int set, unsigned int clear)
+{
+	struct unionfs_node *unp;
+
+	ASSERT_VOP_ELOCKED(vp, __func__);
+	VI_LOCK(vp);
+	unp = VTOUNIONFS(vp);
+	unp->un_flag = (unp->un_flag & ~clear) | set;
+	VI_UNLOCK(vp);
+}
+
 static int
-unionfs_openextattr(struct vop_openextattr_args *ap)
+unionfs_openextattr_impl(struct vop_openextattr_args *ap)
 {
 	struct unionfs_node *unp;
 	struct vnode   *vp;
@@ -2516,25 +2507,45 @@ unionfs_openextattr(struct vop_openextattr_args *ap)
 	    (tvp == unp->un_lowervp && (unp->un_flag & UNIONFS_OPENEXTL)))
 		return (EBUSY);
 
-	error = VOP_OPENEXTATTR(tvp, ap->a_cred, ap->a_td);
+	error = UNIONFS_FORWARD(ap->a_vp, tvp, VOP_OPENEXTATTR(tvp, ap->a_cred, ap->a_td));
 
 	if (error == 0) {
-		if (vn_lock(vp, LK_UPGRADE) != 0)
-			vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
-		if (!VN_IS_DOOMED(vp)) {
+		unp = VTOUNIONFS(vp);
+		if (unp != NULL) {
 			if (tvp == unp->un_uppervp)
-				unp->un_flag |= UNIONFS_OPENEXTU;
+				unionfs_extattr_flags(ap->a_vp, UNIONFS_OPENEXTU, 0);
 			else
-				unp->un_flag |= UNIONFS_OPENEXTL;
+				unionfs_extattr_flags(ap->a_vp, UNIONFS_OPENEXTL, 0);
 		}
-		vn_lock(vp, LK_DOWNGRADE | LK_RETRY);
 	}
 
 	return (error);
 }
 
 static int
-unionfs_closeextattr(struct vop_closeextattr_args *ap)
+unionfs_openextattr(struct vop_openextattr_args *ap)
+{
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_openextattr_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
+	return (error);
+}
+
+static int
+unionfs_closeextattr_impl(struct vop_closeextattr_args *ap)
 {
 	struct unionfs_node *unp;
 	struct vnode   *vp;
@@ -2555,25 +2566,45 @@ unionfs_closeextattr(struct vop_closeextattr_args *ap)
 	if (tvp == NULL)
 		return (EOPNOTSUPP);
 
-	error = VOP_CLOSEEXTATTR(tvp, ap->a_commit, ap->a_cred, ap->a_td);
+	error = UNIONFS_FORWARD(ap->a_vp, tvp, VOP_CLOSEEXTATTR(tvp, ap->a_commit, ap->a_cred, ap->a_td));
 
 	if (error == 0) {
-		if (vn_lock(vp, LK_UPGRADE) != 0)
-			vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
-		if (!VN_IS_DOOMED(vp)) {
+		unp = VTOUNIONFS(vp);
+		if (unp != NULL) {
 			if (tvp == unp->un_uppervp)
-				unp->un_flag &= ~UNIONFS_OPENEXTU;
+				unionfs_extattr_flags(ap->a_vp, 0, UNIONFS_OPENEXTU);
 			else
-				unp->un_flag &= ~UNIONFS_OPENEXTL;
+				unionfs_extattr_flags(ap->a_vp, 0, UNIONFS_OPENEXTL);
 		}
-		vn_lock(vp, LK_DOWNGRADE | LK_RETRY);
 	}
 
 	return (error);
 }
 
 static int
-unionfs_getextattr(struct vop_getextattr_args *ap)
+unionfs_closeextattr(struct vop_closeextattr_args *ap)
+{
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_closeextattr_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
+	return (error);
+}
+
+static int
+unionfs_getextattr_impl(struct vop_getextattr_args *ap)
 {
 	struct unionfs_node *unp;
 	struct vnode   *vp;
@@ -2591,12 +2622,34 @@ unionfs_getextattr(struct vop_getextattr_args *ap)
 	if (vp == NULL)
 		return (EOPNOTSUPP);
 
-	return (VOP_GETEXTATTR(vp, ap->a_attrnamespace, ap->a_name,
-	    ap->a_uio, ap->a_size, ap->a_cred, ap->a_td));
+	return (UNIONFS_FORWARD(ap->a_vp, vp, VOP_GETEXTATTR(vp, ap->a_attrnamespace, ap->a_name,
+	    ap->a_uio, ap->a_size, ap->a_cred, ap->a_td)));
 }
 
 static int
-unionfs_setextattr(struct vop_setextattr_args *ap)
+unionfs_getextattr(struct vop_getextattr_args *ap)
+{
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_getextattr_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
+	return (error);
+}
+
+static int
+unionfs_setextattr_impl(struct vop_setextattr_args *ap)
 {
 	struct unionfs_node *unp;
 	struct vnode   *uvp;
@@ -2631,31 +2684,32 @@ unionfs_setextattr(struct vop_setextattr_args *ap)
 		return (EOPNOTSUPP);
 
 	if (ovp == lvp && lvp->v_type == VREG) {
-		VOP_CLOSEEXTATTR(lvp, 0, cred, td);
+		UNIONFS_FORWARD(ap->a_vp, lvp, VOP_CLOSEEXTATTR(lvp, 0, cred, td));
 		if (uvp == NULL &&
 		    (error = unionfs_copyfile(ap->a_vp, 1, cred, td)) != 0) {
 unionfs_setextattr_reopen:
 			unp = VTOUNIONFS(ap->a_vp);
 			if (unp != NULL && (unp->un_flag & UNIONFS_OPENEXTL) &&
-			    VOP_OPENEXTATTR(lvp, cred, td)) {
+			    UNIONFS_FORWARD(ap->a_vp, lvp, VOP_OPENEXTATTR(lvp, cred, td))) {
 #ifdef DIAGNOSTIC
 				panic("unionfs: VOP_OPENEXTATTR failed");
 #endif
-				unp->un_flag &= ~UNIONFS_OPENEXTL;
+				unionfs_extattr_flags(ap->a_vp, 0, UNIONFS_OPENEXTL);
 			}
 			goto unionfs_setextattr_abort;
 		}
+		unp = VTOUNIONFS(ap->a_vp);
 		uvp = unp->un_uppervp;
-		if ((error = VOP_OPENEXTATTR(uvp, cred, td)) != 0)
+		if ((error = UNIONFS_FORWARD(ap->a_vp, uvp, VOP_OPENEXTATTR(uvp, cred, td))) != 0)
 			goto unionfs_setextattr_reopen;
-		unp->un_flag &= ~UNIONFS_OPENEXTL;
-		unp->un_flag |= UNIONFS_OPENEXTU;
+		unionfs_extattr_flags(ap->a_vp, 0, UNIONFS_OPENEXTL);
+		unionfs_extattr_flags(ap->a_vp, UNIONFS_OPENEXTU, 0);
 		ovp = uvp;
 	}
 
 	if (ovp == uvp) {
 		int lkflags;
-		unionfs_forward_vop_start(ovp, &lkflags);
+		unionfs_forward_vop_start(ap->a_vp, ovp, &lkflags);
 		error = VOP_SETEXTATTR(ovp, ap->a_attrnamespace, ap->a_name,
 		    ap->a_uio, cred, td);
 		unionfs_forward_vop_finish(ap->a_vp, ovp, lkflags);
@@ -2668,7 +2722,29 @@ unionfs_setextattr_abort:
 }
 
 static int
-unionfs_listextattr(struct vop_listextattr_args *ap)
+unionfs_setextattr(struct vop_setextattr_args *ap)
+{
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_setextattr_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
+	return (error);
+}
+
+static int
+unionfs_listextattr_impl(struct vop_listextattr_args *ap)
 {
 	struct unionfs_node *unp;
 	struct vnode *vp;
@@ -2686,12 +2762,34 @@ unionfs_listextattr(struct vop_listextattr_args *ap)
 	if (vp == NULL)
 		return (EOPNOTSUPP);
 
-	return (VOP_LISTEXTATTR(vp, ap->a_attrnamespace, ap->a_uio,
-	    ap->a_size, ap->a_cred, ap->a_td));
+	return (UNIONFS_FORWARD(ap->a_vp, vp, VOP_LISTEXTATTR(vp, ap->a_attrnamespace, ap->a_uio,
+	    ap->a_size, ap->a_cred, ap->a_td)));
 }
 
 static int
-unionfs_deleteextattr(struct vop_deleteextattr_args *ap)
+unionfs_listextattr(struct vop_listextattr_args *ap)
+{
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_listextattr_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
+	return (error);
+}
+
+static int
+unionfs_deleteextattr_impl(struct vop_deleteextattr_args *ap)
 {
 	struct unionfs_node *unp;
 	struct vnode   *uvp;
@@ -2726,35 +2824,59 @@ unionfs_deleteextattr(struct vop_deleteextattr_args *ap)
 		return (EOPNOTSUPP);
 
 	if (ovp == lvp && lvp->v_type == VREG) {
-		VOP_CLOSEEXTATTR(lvp, 0, cred, td);
+		UNIONFS_FORWARD(ap->a_vp, lvp, VOP_CLOSEEXTATTR(lvp, 0, cred, td));
 		if (uvp == NULL &&
 		    (error = unionfs_copyfile(ap->a_vp, 1, cred, td)) != 0) {
 unionfs_deleteextattr_reopen:
 			unp = VTOUNIONFS(ap->a_vp);
 			if (unp != NULL && (unp->un_flag & UNIONFS_OPENEXTL) &&
-			    VOP_OPENEXTATTR(lvp, cred, td)) {
+			    UNIONFS_FORWARD(ap->a_vp, lvp, VOP_OPENEXTATTR(lvp, cred, td))) {
 #ifdef DIAGNOSTIC
 				panic("unionfs: VOP_OPENEXTATTR failed");
 #endif
-				unp->un_flag &= ~UNIONFS_OPENEXTL;
+				unionfs_extattr_flags(ap->a_vp, 0, UNIONFS_OPENEXTL);
 			}
 			goto unionfs_deleteextattr_abort;
 		}
+		unp = VTOUNIONFS(ap->a_vp);
 		uvp = unp->un_uppervp;
-		if ((error = VOP_OPENEXTATTR(uvp, cred, td)) != 0)
+		if ((error = UNIONFS_FORWARD(ap->a_vp, uvp, VOP_OPENEXTATTR(uvp, cred, td))) != 0)
 			goto unionfs_deleteextattr_reopen;
-		unp->un_flag &= ~UNIONFS_OPENEXTL;
-		unp->un_flag |= UNIONFS_OPENEXTU;
+		unionfs_extattr_flags(ap->a_vp, 0, UNIONFS_OPENEXTL);
+		unionfs_extattr_flags(ap->a_vp, UNIONFS_OPENEXTU, 0);
 		ovp = uvp;
 	}
 
 	if (ovp == uvp)
-		error = VOP_DELETEEXTATTR(ovp, ap->a_attrnamespace, ap->a_name,
-		    ap->a_cred, ap->a_td);
+		error = UNIONFS_FORWARD(ap->a_vp, ovp,
+		    VOP_DELETEEXTATTR(ovp, ap->a_attrnamespace, ap->a_name,
+		    ap->a_cred, ap->a_td));
 
 unionfs_deleteextattr_abort:
 	UNIONFS_INTERNAL_DEBUG("unionfs_deleteextattr: leave (%d)\n", error);
 
+	return (error);
+}
+
+static int
+unionfs_deleteextattr(struct vop_deleteextattr_args *ap)
+{
+	enum unionfs_lkupgrade upgrade;
+	struct vnode *vp;
+	int error;
+
+	vp = ap->a_vp;
+	upgrade = unionfs_upgrade_lock(vp);
+	if (upgrade == UNIONFS_LKUPGRADE_DOOMED) {
+		unionfs_downgrade_lock(vp, upgrade);
+		return (ENOENT);
+	}
+	error = unionfs_set_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	if (error == 0) {
+		error = unionfs_deleteextattr_impl(ap);
+		unionfs_clear_in_progress_flag(vp, UNIONFS_EXTATTR_IN_PROGRESS);
+	}
+	unionfs_downgrade_lock(vp, upgrade);
 	return (error);
 }
 
@@ -2783,11 +2905,13 @@ unionfs_setlabel(struct vop_setlabel_args *ap)
 	if (uvp == NULL && lvp->v_type == VREG) {
 		if ((error = unionfs_copyfile(ap->a_vp, 1, ap->a_cred, td)) != 0)
 			return (error);
+		unp = VTOUNIONFS(ap->a_vp);
 		uvp = unp->un_uppervp;
 	}
 
 	if (uvp != NULL)
-		error = VOP_SETLABEL(uvp, ap->a_label, ap->a_cred, td);
+		error = UNIONFS_FORWARD(ap->a_vp, uvp,
+		    VOP_SETLABEL(uvp, ap->a_label, ap->a_cred, td));
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_setlabel: leave (%d)\n", error);
 
@@ -2809,9 +2933,19 @@ unionfs_add_writecount(struct vop_add_writecount_args *ap)
 
 	vp = ap->a_vp;
 	unp = VTOUNIONFS(vp);
+	if (unp == NULL)
+		return (vop_stdadd_writecount_nomsync(ap));
 	tvp = unp->un_uppervp;
+	/* A lower-only FIFO is opened in place; it is never copied up. */
+	if (tvp == NULL && vp->v_type == VFIFO)
+		tvp = unp->un_lowervp;
 	KASSERT(tvp != NULL,
-	    ("%s: adding write ref without upper vnode", __func__));
+	    ("%s: adding write ref without a writable backing vnode", __func__));
+	/*
+	 * The public lock already owns the regular-file/FIFO backing locks.
+	 * This path must not sleep: a stock upper nullfs holds its interlock.
+	 */
+	ASSERT_VOP_LOCKED(tvp, __func__);
 	error = VOP_ADD_WRITECOUNT(tvp, ap->a_inc);
 	if (error != 0)
 		return (error);
@@ -2832,112 +2966,8 @@ unionfs_add_writecount(struct vop_add_writecount_args *ap)
 static int
 unionfs_vput_pair(struct vop_vput_pair_args *ap)
 {
-	struct mount *mp;
-	struct vnode *dvp, *vp, **vpp, *lvp, *uvp, *tvp, *tdvp, *tempvp;
-	struct unionfs_node *dunp, *unp;
-	int error, res;
-
-	dvp = ap->a_dvp;
-	vpp = ap->a_vpp;
-	vp = NULL;
-	lvp = NULL;
-	uvp = NULL;
-	tvp = NULL;
-	unp = NULL;
-
-	dunp = VTOUNIONFS(dvp);
-	if (dunp->un_uppervp != NULL)
-		tdvp = dunp->un_uppervp;
-	else
-		tdvp = dunp->un_lowervp;
-
-	/*
-	 * Underlying vnodes should be locked because the encompassing unionfs
-	 * node is locked, but will not be referenced, as the reference will
-	 * only be on the unionfs node.  Reference them now so that the vput()s
-	 * performed by VOP_VPUT_PAIR() will have a reference to drop.
-	 */
-	vref(tdvp);
-
-	if (vpp != NULL)
-		vp = *vpp;
-
-	if (vp != NULL) {
-		unp = VTOUNIONFS(vp);
-		uvp = unp->un_uppervp;
-		lvp = unp->un_lowervp;
-		if (uvp != NULL)
-			tvp = uvp;
-		else
-			tvp = lvp;
-		vref(tvp);
-
-		/*
-		 * If we're being asked to return a locked child vnode, then
-		 * we may need to create a replacement vnode in case the
-		 * original is reclaimed while the lock is dropped.  In that
-		 * case we'll need to ensure the mount and the underlying
-		 * vnodes aren't also recycled during that window.
-		 */
-		if (!ap->a_unlock_vp) {
-			vhold(vp);
-			if (uvp != NULL)
-				vhold(uvp);
-			if (lvp != NULL)
-				vhold(lvp);
-			mp = vp->v_mount;
-			vfs_ref(mp);
-		}
-	}
-
-	ASSERT_VOP_LOCKED(tdvp, __func__);
-	ASSERT_VOP_LOCKED(tvp, __func__);
-
-	if (tdvp == dunp->un_uppervp && tvp != NULL && tvp == lvp) {
-		vput(tvp);
-		vput(tdvp);
-		res = 0;
-	} else {
-		res = VOP_VPUT_PAIR(tdvp, tvp != NULL ? &tvp : NULL, true);
-	}
-
-	ASSERT_VOP_UNLOCKED(tdvp, __func__);
-	ASSERT_VOP_UNLOCKED(tvp, __func__);
-
-	/*
-	 * VOP_VPUT_PAIR() dropped the references we added to the underlying
-	 * vnodes, now drop the caller's reference to the unionfs vnodes.
-	 */
-	if (vp != NULL && ap->a_unlock_vp)
-		vrele(vp);
-	vrele(dvp);
-
-	if (vp == NULL || ap->a_unlock_vp)
-		return (res);
-
-	/*
-	 * We're being asked to return a locked vnode.  At this point, the
-	 * underlying vnodes have been unlocked, so vp may have been reclaimed.
-	 */
-	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
-	if (vp->v_data == NULL && vfs_busy(mp, MBF_NOWAIT) == 0) {
-		vput(vp);
-		error = unionfs_nodeget(mp, uvp, lvp, dvp, &tempvp, NULL);
-		if (error == 0) {
-			vn_lock(tempvp, LK_EXCLUSIVE | LK_RETRY);
-			*vpp = tempvp;
-		} else
-			vget(vp, LK_EXCLUSIVE | LK_RETRY);
-		vfs_unbusy(mp);
-	}
-	if (lvp != NULL)
-		vdrop(lvp);
-	if (uvp != NULL)
-		vdrop(uvp);
-	vdrop(vp);
-	vfs_rel(mp);
-
-	return (res);
+	/* Stable private locks need no backing-vnode lock handover. */
+	return (vop_stdvput_pair(ap));
 }
 
 static int
@@ -2955,7 +2985,7 @@ unionfs_set_text(struct vop_set_text_args *ap)
 	unp = VTOUNIONFS(ap->a_vp);
 	ASSERT_VOP_LOCKED(ap->a_vp, __func__);
 	tvp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
-	error = VOP_SET_TEXT(tvp);
+	error = UNIONFS_FORWARD(ap->a_vp, tvp, VOP_SET_TEXT(tvp));
 	return (error);
 }
 
@@ -2968,7 +2998,7 @@ unionfs_unset_text(struct vop_unset_text_args *ap)
 	ASSERT_VOP_LOCKED(ap->a_vp, __func__);
 	unp = VTOUNIONFS(ap->a_vp);
 	tvp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
-	VOP_UNSET_TEXT_CHECKED(tvp);
+	UNIONFS_FORWARD_VOID(ap->a_vp, tvp, VOP_UNSET_TEXT_CHECKED(tvp));
 	return (0);
 }
 
@@ -2981,6 +3011,8 @@ unionfs_unp_bind(struct vop_unp_bind_args *ap)
 	ASSERT_VOP_LOCKED(ap->a_vp, __func__);
 	unp = VTOUNIONFS(ap->a_vp);
 	tvp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
+	/* uipc_bindat() holds the PCB mutex: do not drop/reacquire locks. */
+	ASSERT_VOP_ELOCKED(tvp, __func__);
 	VOP_UNP_BIND(tvp, ap->a_unpcb);
 	return (0);
 }
@@ -2994,6 +3026,8 @@ unionfs_unp_connect(struct vop_unp_connect_args *ap)
 	ASSERT_VOP_LOCKED(ap->a_vp, __func__);
 	unp = VTOUNIONFS(ap->a_vp);
 	tvp = unp->un_uppervp != NULL ? unp->un_uppervp : unp->un_lowervp;
+	/* The caller holds an unp vnode-pool mutex here. */
+	ASSERT_VOP_LOCKED(tvp, __func__);
 	VOP_UNP_CONNECT(tvp, ap->a_unpcb);
 	return (0);
 }
@@ -3055,7 +3089,7 @@ struct vop_vector unionfs_vnodeops = {
 	.vop_link =		unionfs_link,
 	.vop_listextattr =	unionfs_listextattr,
 	.vop_lock1 =		unionfs_lock,
-	.vop_lookup =		vfs_cache_lookup,
+	.vop_lookup =		unionfs_lookup_vop,
 	.vop_mkdir =		unionfs_mkdir,
 	.vop_mknod =		unionfs_mknod,
 	.vop_open =		unionfs_open,

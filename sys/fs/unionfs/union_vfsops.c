@@ -293,19 +293,19 @@ unionfs_domount(struct mount *mp)
 	if (lvp1 != NULL && lvp1 == lvp2)
 		error = EDEADLK;
 	if (lvp1 != NULL)
-		vrele(lvp1);
+		vrele_defer(lvp1);
 	if (lvp2 != NULL)
-		vrele(lvp2);
+		vrele_defer(lvp2);
 
 	/*
 	 * Get the unionfs root vnode.
 	 */
 	if (error == 0) {
 		error = unionfs_nodeget(mp, ump->um_uppervp, ump->um_lowervp,
-		    NULL, &(ump->um_rootvp), NULL);
+		    NULL, &(ump->um_rootvp), NULL, false);
 	}
 	if (error != 0) {
-		vrele(upperrootvp);
+		vrele_defer(upperrootvp);
 		free(ump, M_UNIONFSMNT);
 		mp->mnt_data = NULL;
 		return (error);
@@ -330,7 +330,7 @@ unionfs_domount(struct mount *mp)
 	ump->um_uppermp = vfs_register_upper_from_vp(ump->um_uppervp, mp,
 	    &ump->um_upper_link);
 
-	vrele(upperrootvp);
+	vrele_defer(upperrootvp);
 
 	if (ump->um_lowermp == NULL || ump->um_uppermp == NULL) {
 		if (ump->um_lowermp != NULL)
@@ -343,26 +343,7 @@ unionfs_domount(struct mount *mp)
 		return (ENOENT);
 	}
 
-	/*
-	 * Specify that the covered vnode lock should remain held while
-	 * lookup() performs the cross-mount walk.  This prevents a lock-order
-	 * reversal between the covered vnode lock (which is also locked by
-	 * unionfs_lock()) and the mountpoint's busy count.  Without this,
-	 * unmount will lock the covered vnode lock (directly through the
-	 * covered vnode) and wait for the busy count to drain, while a
-	 * concurrent lookup will increment the busy count and then may lock
-	 * the covered vnode lock (indirectly through unionfs_lock()).
-	 *
-	 * Note that this is only needed for the 'below' case in which the
-	 * upper vnode is also the covered vnode, because unionfs_lock()
-	 * only locks the upper vnode as long as both lower and upper vnodes
-	 * are present (which they will always be for the unionfs mount root).
-	 */
-	if (below) {
-		vn_lock(mp->mnt_vnodecovered, LK_EXCLUSIVE | LK_RETRY | LK_CANRECURSE);
-		mp->mnt_vnodecovered->v_vflag |= VV_CROSSLOCK;
-		VOP_UNLOCK(mp->mnt_vnodecovered);
-	}
+	/* The root has its own lock; no covered-lock recursion is needed. */
 
 	MNT_ILOCK(mp);
 	if ((ump->um_lowermp->mnt_flag & MNT_LOCAL) != 0 &&
@@ -417,9 +398,6 @@ unionfs_unmount(struct mount *mp, int mntflags)
 	if (error)
 		return (error);
 
-	vn_lock(mp->mnt_vnodecovered, LK_EXCLUSIVE | LK_RETRY | LK_CANRECURSE);
-	mp->mnt_vnodecovered->v_vflag &= ~VV_CROSSLOCK;
-	VOP_UNLOCK(mp->mnt_vnodecovered);
 	vfs_unregister_upper(ump->um_lowermp, &ump->um_lower_link);
 	vfs_unregister_upper(ump->um_uppermp, &ump->um_upper_link);
 	free(ump, M_UNIONFSMNT);
@@ -526,7 +504,7 @@ unionfs_statfs(struct mount *mp, struct statfs *sbp)
 	 * (write able vfs have priority)
 	 */
 	sbp->f_type = mstat->f_type;
-	sbp->f_flags = mstat->f_flags;
+	/* Preserve the union mount flags already supplied by VFS_STATFS(). */
 	sbp->f_bsize = mstat->f_bsize;
 	sbp->f_iosize = mstat->f_iosize;
 
