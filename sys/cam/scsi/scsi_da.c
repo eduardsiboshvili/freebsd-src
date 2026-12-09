@@ -2582,28 +2582,28 @@ dadeletemethodset(struct da_softc *softc, da_delete_methods delete_method)
 static off_t
 dadeletemaxsize(struct da_softc *softc, da_delete_methods delete_method)
 {
-	off_t sectors;
+	uint64_t sectors;
 
 	switch(delete_method) {
 	case DA_DELETE_UNMAP:
-		sectors = (off_t)softc->unmap_max_lba;
+		sectors = softc->unmap_max_lba;
 		break;
 	case DA_DELETE_ATA_TRIM:
-		sectors = (off_t)ATA_DSM_RANGE_MAX * softc->trim_max_ranges;
+		sectors = (uint64_t)ATA_DSM_RANGE_MAX * softc->trim_max_ranges;
 		break;
 	case DA_DELETE_WS16:
-		sectors = omin(softc->ws_max_blks, WS16_MAX_BLKS);
+		sectors = MIN(softc->ws_max_blks, WS16_MAX_BLKS);
 		break;
 	case DA_DELETE_ZERO:
 	case DA_DELETE_WS10:
-		sectors = omin(softc->ws_max_blks, WS10_MAX_BLKS);
+		sectors = MIN(softc->ws_max_blks, WS10_MAX_BLKS);
 		break;
 	default:
 		return 0;
 	}
 
 	return (off_t)softc->params.secsize *
-	    omin(sectors, softc->params.sectors);
+	    MIN(sectors, softc->params.sectors);
 }
 
 static void
@@ -4791,12 +4791,19 @@ dadone(struct cam_periph *periph, union ccb *done_ccb)
 	 */
 	if (state == DA_CCB_DELETE) {
 		TAILQ_INIT(&queue);
-		TAILQ_INSERT_HEAD(&queue, bp, bio_queue);
-		TAILQ_CONCAT(&queue, &softc->delete_run_queue.queue,
-		    bio_queue);
-		softc->delete_run_queue.insert_point = NULL;
-		cam_iosched_bio_queue_update_stats(softc->cam_iosched, &queue,
-		    done_ccb, bp->bio_error);
+		/*
+		 * bp is NULL when cmd6workaround() has already put this
+		 * request and the rest of delete_run_queue back on the
+		 * iosched queue to retry with another delete method.
+		 */
+		if (bp != NULL) {
+			TAILQ_INSERT_HEAD(&queue, bp, bio_queue);
+			TAILQ_CONCAT(&queue, &softc->delete_run_queue.queue,
+			    bio_queue);
+			softc->delete_run_queue.insert_point = NULL;
+			cam_iosched_bio_queue_update_stats(softc->cam_iosched,
+			    &queue, done_ccb, bp->bio_error);
+		}
 	} else {
 		cam_iosched_bio_update_stats(softc->cam_iosched, bp, done_ccb);
 	}
@@ -5455,8 +5462,6 @@ dadone_probecache(struct cam_periph *periph, union ccb *done_ccb)
 	priority = done_ccb->ccb_h.pinfo.priority;
 	csio = &done_ccb->csio;
 	sense_hdr = (struct scsi_mode_header_6 *)csio->data_ptr;
-	cache_page = (struct scsi_caching_page *)(csio->data_ptr +
-	    sizeof(struct scsi_mode_header_6) + sense_hdr->blk_desc_len);
 
 	if ((csio->ccb_h.status & CAM_STATUS_MASK) == CAM_REQ_CMP) {
 		/*
@@ -5469,8 +5474,9 @@ dadone_probecache(struct cam_periph *periph, union ccb *done_ccb)
 		 * request a bigger buffer). The devices that have problems are
 		 * typically cheap USB thumb drives.
 		 */
-		if (sense_hdr->data_length + 1 <
-		    sense_hdr->blk_desc_len + sizeof(*cache_page)) {
+		cache_page = find_mode_page_len_6(sense_hdr,
+		    csio->dxfer_len - csio->resid, sizeof(*cache_page));
+		if (cache_page == NULL) {
 			if (bootverbose)
 				xpt_print(done_ccb->ccb_h.path,
 			    "CACHE PAGE TOO SHORT data len %d desc len %d\n",
