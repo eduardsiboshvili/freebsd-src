@@ -63,7 +63,9 @@ Use
 followed by
 .Fn door_shm_unmap
 to clean up a directly created pair region.
-An attached peer only unmaps its local handle.
+An attached peer normally only unmaps its local handle. After transfer of a
+PAIR originally created by the server, the current mapped consumer also holds
+the region destroy authority; the retired server creator loses that authority.
 .Pp
 .Fn door_shm_pair_load
 performs an acquire load without entering the kernel.
@@ -92,7 +94,7 @@ Sequence words must not be reset while participants are active.
 A complete 32-bit wrap between observation and wait can cause ABA; applications
 must bound that interval or change their higher-level generation.
 .Pp
-Destroy, Door revoke, or exit/exec of a participant invalidates the pair and
+Destroy, Door revoke, or exit/exec of a current participant invalidates the pair and
 wakes its registered waiters.
 Retained mappings are not forcibly removed.
 Unmap only after joining local users of those mappings.
@@ -149,6 +151,23 @@ Integer functions return zero on success and -1 with
 on error.
 .Fn door_shm_pool_region
 returns NULL on error.
+.Sh RECEIVE OWNERSHIP TRANSFER
+Existing callback offer/claim and backup recovery preserve PAIR objects and both
+sequence words. The new owner must enumerate and map regions with
+.Fn door_shm_pair_attach
+before attaching a callback pool. Old consumer-only WAIT/WAKE authority is lost;
+blocked kernel waits finish EPERM. Independent client creators retain their role.
+An old consumer registration cannot revive after a round trip to the same process.
+.Pp
+For PAIR originally created by the endpoint owner, handoff retires that server
+creator role so its later exit/exec does not delete the new owner's channel.
+Late exit/exec of an independent client creator still invalidates its PAIR.
+Xattach startup abort preserves mappings, counters and current PAIR membership.
+.Pp
+Existing mappings are not revoked. Notify publishes its memory increment before
+kernel permission checking, and memory-only load/mismatch wait paths do not
+prove role authority. Applications must stop old userspace channel access at
+handoff. Page-view/loan migration remains separate.
 .Sh ERRORS
 .Bl -tag -width ETIMEDOUT
 .It Bq Er EAGAIN

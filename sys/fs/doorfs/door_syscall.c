@@ -164,6 +164,1245 @@ door_sys_leave(struct thread *td, struct file *fp, int stop_prev)
 }
 
 static int
+door_sys_forward(struct thread *td, long uptr, bool resources)
+{
+	struct door_ioc_forward_resources record = {0};
+	struct door_ioc_forward *arg = &record.difr_forward;
+	struct door *target;
+	struct file *fp;
+	int error, stop_prev;
+
+	/* Snapshot the complete selected wire record once; do not reread a
+	 * mutable userspace header when selecting the vector extension. */
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &record,
+	    resources ? sizeof(record) : sizeof(*arg));
+	if (error != 0)
+		return (error);
+	error = door_sys_range(td, arg->dif_request_ptr, arg->dif_request_size);
+	if (error != 0)
+		return (error);
+	if (resources) {
+		if (record.difr_count > DOOR_MAX_DESC)
+			return (E2BIG);
+		error = door_sys_range(td, record.difr_resources_ptr,
+		    record.difr_count * sizeof(struct door_forward_resource));
+		if (error != 0)
+			return (error);
+	}
+	error = door_sys_enter(td, arg->dif_target_fd, &door_call_rights, false,
+	    SIGDEFERSTOP_EINTR, &fp, &target, &stop_prev);
+	if (error != 0)
+		return (error);
+	error = door_forward_bound(target, td, arg, resources ? &record : NULL);
+	door_sys_leave(td, fp, stop_prev);
+	return (error);
+}
+
+static int
+door_sys_forward_cap_array(struct thread *td, unsigned long uptr)
+{
+    struct door_ioc_forward_cap_array record;
+    struct door_ioc_forward *arg = &record.difca_forward;
+    struct door *target;
+    struct file *fp;
+    int error, stop_prev;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &record, sizeof(record));
+    if (error != 0)
+        return (error);
+    if (record.difca_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    error = door_sys_range(td, arg->dif_request_ptr, arg->dif_request_size);
+    if (error == 0)
+        error = door_sys_range(td, record.difca_entries,
+            (uint64_t)record.difca_count * sizeof(struct door_cap_array_entry));
+    if (error != 0)
+        return (error);
+    error = door_sys_enter(td, arg->dif_target_fd, &door_call_rights, false,
+        SIGDEFERSTOP_SILENT, &fp, &target, &stop_prev);
+    if (error != 0)
+        return (error);
+    error = door_forward_cap_array_bound(target, td, &record);
+    door_sys_leave(td, fp, stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_forward_ool_consumev(struct thread *td, unsigned long uptr)
+{
+    struct door_ioc_forward_oolv record;
+    struct door_ool_batch sources;
+    struct door_ioc_forward_resources *vector = &record.difov_forward;
+    struct door_ioc_forward *arg = &vector->difr_forward;
+    struct door *target;
+    struct file *fp;
+    int error, stop_prev;
+    bool child;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &record, sizeof(record));
+    if (error != 0)
+        return (error);
+    if (record.difov_reserved != 0 || (record.difov_count != 0 && record.difov_ranges == 0))
+        return (EINVAL);
+    if (record.difov_count > DOOR_OOL_CONSUMEV_MAX ||
+        vector->difr_count > DOOR_MAX_DESC - record.difov_count)
+        return (E2BIG);
+    error = door_sys_range(td, arg->dif_request_ptr, arg->dif_request_size);
+    if (error == 0)
+        error = door_sys_range(td, vector->difr_resources_ptr,
+            (uint64_t)vector->difr_count * sizeof(struct door_forward_resource));
+    sources.count = record.difov_count;
+    if (error == 0)
+        error = door_sys_range(td, record.difov_ranges,
+            (uint64_t)sources.count * sizeof(sources.ranges[0]));
+    if (error == 0 && sources.count != 0)
+        error = door_sys_copyin(td, (void *)(uintptr_t)record.difov_ranges,
+            sources.ranges, sources.count * sizeof(sources.ranges[0]));
+    for (uint32_t i = 0; error == 0 && i < sources.count; i++)
+        error = door_sys_range(td, sources.ranges[i].dor_address, sources.ranges[i].dor_size);
+    if (error != 0)
+        return (error);
+    PROC_LOCK(td->td_proc);
+    child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+    PROC_UNLOCK(td->td_proc);
+    if (child)
+        return (EBUSY);
+    error = door_sys_enter(td, arg->dif_target_fd, &door_call_rights, false,
+        SIGDEFERSTOP_SILENT, &fp, &target, &stop_prev);
+    if (error != 0)
+        return (error);
+    error = door_forward_ool_consumev_bound(target, td, &record, &sources);
+    door_sys_leave(td, fp, stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_forward_ool_consume(struct thread *td, unsigned long uptr)
+{
+    struct door_ioc_forward_ool record;
+    struct door_ioc_forward_resources *vector = &record.difo_forward;
+    struct door_ioc_forward *arg = &vector->difr_forward;
+    struct door *target;
+    struct file *fp;
+    int error, stop_prev;
+    bool child;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &record, sizeof(record));
+    if (error != 0)
+        return (error);
+    if (vector->difr_count >= DOOR_MAX_DESC)
+        return (E2BIG);
+    error = door_sys_range(td, arg->dif_request_ptr, arg->dif_request_size);
+    if (error == 0)
+        error = door_sys_range(td, vector->difr_resources_ptr,
+            (uint64_t)vector->difr_count * sizeof(struct door_forward_resource));
+    if (error == 0)
+        error = door_sys_range(td, record.difo_source, record.difo_size);
+    if (error != 0)
+        return (error);
+    PROC_LOCK(td->td_proc);
+    child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+    PROC_UNLOCK(td->td_proc);
+    if (child)
+        return (EBUSY);
+    error = door_sys_enter(td, arg->dif_target_fd, &door_call_rights, false,
+        SIGDEFERSTOP_SILENT, &fp, &target, &stop_prev);
+    if (error != 0)
+        return (error);
+    error = door_forward_ool_consume_bound(target, td, &record);
+    door_sys_leave(td, fp, stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_reply_export(struct thread *td, long uptr)
+{
+	struct door_ioc_reply_export arg;
+	int error, fd, stop_prev;
+
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error != 0)
+		return (error);
+	stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+	error = door_reply_export_bound(td, &arg, &fd);
+	if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+		sigallowstop_impl(stop_prev);
+	if (error == 0)
+		td->td_retval[0] = fd;
+	return (error);
+}
+
+static int
+door_sys_reply_send(struct thread *td, long value, long uptr)
+{
+	struct door_ioc_reply_send arg;
+	int error, fd, stop_prev;
+
+	error = door_sys_decode_fd(value, &fd);
+	if (error != 0)
+		return (error);
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error != 0)
+		return (error);
+	error = door_sys_range(td, arg.dirs_ptr, arg.dirs_size);
+	if (error != 0)
+		return (error);
+	stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+	error = door_reply_send_fd(td, fd, &arg);
+	if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+		sigallowstop_impl(stop_prev);
+	return (error);
+}
+
+static int
+door_sys_reply_send_desc(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_reply_send_desc arg;
+    int error, fd, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dirsd_count > DOOR_RECEIVE_MAX_DESC)
+        return (E2BIG);
+    error = door_sys_range(td, arg.dirsd_reply.dirs_ptr, arg.dirsd_reply.dirs_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.dirsd_desc_ptr,
+            (uint64_t)arg.dirsd_count * sizeof(struct door_kdesc));
+    if (error != 0)
+        return (error);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    error = door_reply_send_desc_fd(td, fd, &arg);
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_return_cap_array(struct thread *td, unsigned long uptr)
+{
+    struct door_ioc_return_cap_array arg;
+    int error, previous;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dirtca_reply.dirca_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    error = door_sys_range(td, arg.dirtca_reply.dirca_data, arg.dirtca_reply.dirca_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.dirtca_reply.dirca_entries,
+            (uint64_t)arg.dirtca_reply.dirca_count * sizeof(struct door_cap_array_entry));
+    if (error != 0)
+        return (error);
+    previous = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = door_return_cap_array_bound(td, &arg);
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_return_ool_consumev(struct thread *td, unsigned long uptr)
+{
+    struct door_ioc_return_oolv arg;
+    struct door_ool_batch batch;
+    struct door_ioc_reply_oolv *reply = &arg.dirtv_reply;
+    int error, stop_prev;
+    bool child;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (reply->dirov_reserved != 0 || (reply->dirov_count != 0 && reply->dirov_ranges == 0))
+        return (EINVAL);
+    if (reply->dirov_count > DOOR_OOL_CONSUMEV_MAX ||
+        reply->dirov_reply.dirsd_count > DOOR_MAX_DESC - reply->dirov_count)
+        return (E2BIG);
+    error = door_sys_range(td, reply->dirov_reply.dirsd_reply.dirs_ptr,
+        reply->dirov_reply.dirsd_reply.dirs_size);
+    if (error == 0)
+        error = door_sys_range(td, reply->dirov_reply.dirsd_desc_ptr,
+            (uint64_t)reply->dirov_reply.dirsd_count * sizeof(struct door_kdesc));
+    batch.count = reply->dirov_count;
+    if (error == 0)
+        error = door_sys_range(td, reply->dirov_ranges,
+            (uint64_t)batch.count * sizeof(batch.ranges[0]));
+    if (error == 0 && batch.count != 0)
+        error = door_sys_copyin(td, (void *)(uintptr_t)reply->dirov_ranges,
+            batch.ranges, batch.count * sizeof(batch.ranges[0]));
+    for (uint32_t i = 0; error == 0 && i < batch.count; i++)
+        error = door_sys_range(td, batch.ranges[i].dor_address, batch.ranges[i].dor_size);
+    if (error != 0)
+        return (error);
+    PROC_LOCK(td->td_proc);
+    child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+    PROC_UNLOCK(td->td_proc);
+    if (child)
+        return (EBUSY);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = door_return_ool_consumev_bound(td, &arg, &batch);
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_return_ool_consume(struct thread *td, unsigned long uptr)
+{
+    struct door_ioc_return_ool arg;
+    struct door_ioc_reply_ool *reply = &arg.dirt_reply;
+    int error, stop_prev;
+    bool child;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (reply->diroo_reply.dirsd_count >= DOOR_MAX_DESC)
+        return (E2BIG);
+    error = door_sys_range(td, reply->diroo_reply.dirsd_reply.dirs_ptr,
+        reply->diroo_reply.dirsd_reply.dirs_size);
+    if (error == 0)
+        error = door_sys_range(td, reply->diroo_reply.dirsd_desc_ptr,
+            (uint64_t)reply->diroo_reply.dirsd_count * sizeof(struct door_kdesc));
+    if (error == 0)
+        error = door_sys_range(td, reply->diroo_source, reply->diroo_size);
+    if (error != 0)
+        return (error);
+    PROC_LOCK(td->td_proc);
+    child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+    PROC_UNLOCK(td->td_proc);
+    if (child)
+        return (EBUSY);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = door_return_ool_consume_bound(td, &arg);
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_reply_cap_array(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_reply_cap_array arg;
+    int fd, error, previous;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dirca_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    error = door_sys_range(td, arg.dirca_data, arg.dirca_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.dirca_entries,
+            (uint64_t)arg.dirca_count * sizeof(struct door_cap_array_entry));
+    if (error != 0)
+        return (error);
+    previous = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = door_reply_cap_array_fd(td, fd, &arg);
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_reply_ool_consumev(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_reply_oolv arg;
+    struct door_ool_batch batch;
+    int error, fd, stop_prev;
+    bool child;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dirov_reserved != 0 || (arg.dirov_count != 0 && arg.dirov_ranges == 0))
+        return (EINVAL);
+    if (arg.dirov_count > DOOR_OOL_CONSUMEV_MAX ||
+        arg.dirov_reply.dirsd_count > DOOR_MAX_DESC - arg.dirov_count)
+        return (E2BIG);
+    error = door_sys_range(td, arg.dirov_reply.dirsd_reply.dirs_ptr,
+        arg.dirov_reply.dirsd_reply.dirs_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.dirov_reply.dirsd_desc_ptr,
+            (uint64_t)arg.dirov_reply.dirsd_count * sizeof(struct door_kdesc));
+    batch.count = arg.dirov_count;
+    if (error == 0)
+        error = door_sys_range(td, arg.dirov_ranges,
+            (uint64_t)batch.count * sizeof(batch.ranges[0]));
+    if (error == 0 && batch.count != 0)
+        error = door_sys_copyin(td, (void *)(uintptr_t)arg.dirov_ranges,
+            batch.ranges, batch.count * sizeof(batch.ranges[0]));
+    for (uint32_t i = 0; error == 0 && i < batch.count; i++)
+        error = door_sys_range(td, batch.ranges[i].dor_address, batch.ranges[i].dor_size);
+    if (error != 0)
+        return (error);
+    PROC_LOCK(td->td_proc);
+    child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+    PROC_UNLOCK(td->td_proc);
+    if (child)
+        return (EBUSY);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = door_reply_ool_consumev_fd(td, fd, &arg, &batch);
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_reply_ool_consume(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_reply_ool arg;
+    int error, fd, stop_prev;
+    bool child;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.diroo_reply.dirsd_count >= DOOR_MAX_DESC)
+        return (E2BIG);
+    error = door_sys_range(td, arg.diroo_reply.dirsd_reply.dirs_ptr,
+        arg.diroo_reply.dirsd_reply.dirs_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.diroo_reply.dirsd_desc_ptr,
+            (uint64_t)arg.diroo_reply.dirsd_count * sizeof(struct door_kdesc));
+    if (error == 0)
+        error = door_sys_range(td, arg.diroo_source, arg.diroo_size);
+    if (error != 0)
+        return (error);
+    PROC_LOCK(td->td_proc);
+    child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+    PROC_UNLOCK(td->td_proc);
+    if (child)
+        return (EBUSY);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = door_reply_ool_consume_fd(td, fd, &arg);
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_ool_consumev(struct thread *td, long uptr)
+{
+    struct door_ioc_ool_consumev arg;
+    struct door_ool_range ranges[DOOR_OOL_CONSUMEV_MAX];
+    int error, previous;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.diocv_version != DOOR_ABI_VERSION || arg.diocv_flags != 0 ||
+        arg.diocv_reserved != 0 || (arg.diocv_count != 0 && arg.diocv_ranges == 0))
+        return (EINVAL);
+    if (arg.diocv_count > DOOR_OOL_CONSUMEV_MAX)
+        return (E2BIG);
+    error = door_sys_range(td, arg.diocv_ranges,
+        (uint64_t)arg.diocv_count * sizeof(*ranges));
+    if (error == 0)
+        error = door_sys_range(td, arg.diocv_fds,
+            (uint64_t)arg.diocv_count * sizeof(int32_t));
+    if (error == 0 && arg.diocv_count != 0)
+        error = door_sys_copyin(td, (void *)(uintptr_t)arg.diocv_ranges, ranges,
+            arg.diocv_count * sizeof(*ranges));
+    for (uint32_t i = 0; error == 0 && i < arg.diocv_count; i++)
+        error = door_sys_range(td, ranges[i].dor_address, ranges[i].dor_size);
+    if (error != 0)
+        return (error);
+    previous = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    error = door_ool_consumev_fd(td, ranges, arg.diocv_count, arg.diocv_fds);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    return (error);
+}
+
+static int
+door_sys_ool_create(struct thread *td, long uptr)
+{
+    struct door_ioc_ool_create arg;
+    int fd, error, stop_prev;
+
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    error = door_sys_range(td, arg.dioc_data_ptr, arg.dioc_size);
+    if (error != 0)
+        return (error);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    error = door_ool_create_fd(td, &arg, &fd);
+    if (error == 0)
+        td->td_retval[0] = fd;
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_ool_info(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_ool_info arg;
+    int fd, error;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error == 0)
+        error = door_ool_info_fd(td, fd, &arg);
+    if (error == 0)
+        error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+    return (error);
+}
+
+static int
+door_sys_no_senders_sync(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_no_senders_sync arg;
+    int fd, error, result, stop_prev;
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dins_version != DOOR_ABI_VERSION ||
+        (arg.dins_flags != 0 && arg.dins_flags != DOOR_NO_SENDERS_SYNC_CREATE &&
+         arg.dins_flags != DOOR_NO_SENDERS_SYNC_ISSUANCE) ||
+        (arg.dins_flags != DOOR_NO_SENDERS_SYNC_CREATE && arg.dins_sync != 0) ||
+        arg.dins_state != 0 || arg.dins_error != 0 || arg.dins_generation != 0 ||
+        arg.dins_issued != 0 || arg.dins_event_issued != 0 ||
+        arg.dins_clients != 0 || arg.dins_reserved != 0)
+        return (EINVAL);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    if (arg.dins_flags == DOOR_NO_SENDERS_SYNC_CREATE) {
+        error = door_no_senders_watch_sync_fd(td, fd, arg.dins_sync, &result);
+        if (error == 0)
+            td->td_retval[0] = result;
+    } else {
+        error = arg.dins_flags == DOOR_NO_SENDERS_SYNC_ISSUANCE ?
+            door_client_issuance_fd(td, fd, &arg) : door_no_senders_status_sync_fd(td, fd, &arg);
+        if (error == 0)
+            error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+    }
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_send_once(struct thread *td, long value, long uptr, unsigned op)
+{
+    struct door_ioc_send_once_create create;
+    struct door_ioc_send_once_send send;
+    struct door_ioc_send_once_info info;
+    int error, fd, result, previous;
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0) return (error);
+    if (op == DOOR_SC_SEND_ONCE_CREATE)
+        error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &create, sizeof(create));
+    else if (op == DOOR_SC_SEND_ONCE_INFO)
+        error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &info, sizeof(info));
+    else {
+        error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &send, sizeof(send));
+        if (error == 0) error = door_sys_range(td, send.disos_data_ptr, send.disos_data_size);
+        if (error == 0 && send.disos_desc_count > DOOR_MAX_DESC) error = E2BIG;
+        if (error == 0) error = door_sys_range(td, send.disos_desc_ptr,
+            (uint64_t)send.disos_desc_count * sizeof(struct door_kdesc));
+    }
+    if (error != 0) return (error);
+    if (__predict_false((td->td_proc->p_flag & P_PPWAIT) != 0)) {
+        bool child;
+        PROC_LOCK(td->td_proc);
+        child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+        PROC_UNLOCK(td->td_proc);
+        if (child) return (EBUSY);
+    }
+    previous = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    if (op == DOOR_SC_SEND_ONCE_CREATE) {
+        error = door_send_once_create_fd(td, fd, &create, &result);
+        if (error == 0) td->td_retval[0] = result;
+    } else if (op == DOOR_SC_SEND_ONCE_INFO) {
+        error = door_send_once_info_fd(td, fd, &info);
+        if (error == 0) error = door_sys_copyout(td, &info, (void *)(uintptr_t)uptr, sizeof(info));
+        if (error == 0) td->td_retval[0] = 0;
+    } else {
+        error = door_send_once_send_fd(td, fd, &send);
+        if (error == 0) td->td_retval[0] = 0;
+    }
+    if (previous != SIGDEFERSTOP_VAL_NCHG) sigallowstop_impl(previous);
+    return (error);
+}
+
+static int
+door_sys_send_once_oolv(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_send_once_oolv arg;
+    struct door_ool_batch batch;
+    int fd, error, previous;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.disov_reserved != 0 || (arg.disov_count != 0 && arg.disov_ranges == 0))
+        return (EINVAL);
+    if (arg.disov_count > DOOR_OOL_CONSUMEV_MAX ||
+        arg.disov_message.disos_desc_count > DOOR_MAX_DESC - arg.disov_count)
+        return (E2BIG);
+    batch.count = arg.disov_count;
+    error = door_sys_range(td, arg.disov_ranges, (uint64_t)batch.count * sizeof(batch.ranges[0]));
+    if (error == 0)
+        error = door_sys_range(td, arg.disov_message.disos_data_ptr, arg.disov_message.disos_data_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.disov_message.disos_desc_ptr,
+            (uint64_t)arg.disov_message.disos_desc_count * sizeof(struct door_kdesc));
+    if (error == 0 && batch.count != 0)
+        error = door_sys_copyin(td, (void *)(uintptr_t)arg.disov_ranges, batch.ranges,
+            batch.count * sizeof(batch.ranges[0]));
+    for (uint32_t i = 0; error == 0 && i < batch.count; i++)
+        error = door_sys_range(td, batch.ranges[i].dor_address, batch.ranges[i].dor_size);
+    if (error != 0)
+        return (error);
+    if (__predict_false((td->td_proc->p_flag & P_PPWAIT) != 0)) {
+        bool child;
+        PROC_LOCK(td->td_proc);
+        child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+        PROC_UNLOCK(td->td_proc);
+        if (child)
+            return (EBUSY);
+    }
+    previous = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    error = door_send_once_oolv_fd(td, fd, &arg.disov_message, &batch);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    return (error);
+}
+
+static int
+door_sys_send_once_ool(struct thread *td, long value, long uptr)
+{
+	struct door_ioc_send_once_ool arg;
+	const struct door_ioc_send_once_send *message = &arg.disoo_message;
+	int fd, error, previous;
+	bool child;
+	error = door_sys_decode_fd(value, &fd);
+	if (error != 0) return (error);
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error == 0) error = door_sys_range(td, message->disos_data_ptr, message->disos_data_size);
+	if (error == 0) error = door_sys_range(td, arg.disoo_source, arg.disoo_size);
+	if (error == 0 && message->disos_desc_count >= DOOR_MAX_DESC) error = E2BIG;
+	if (error == 0) error = door_sys_range(td, message->disos_desc_ptr,
+		(uint64_t)message->disos_desc_count * sizeof(struct door_kdesc));
+	if (error != 0) return (error);
+	if (__predict_false((td->td_proc->p_flag & P_PPWAIT) != 0)) {
+		PROC_LOCK(td->td_proc);
+		child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+		PROC_UNLOCK(td->td_proc);
+		if (child) return (EBUSY);
+	}
+	previous = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+	error = door_send_once_ool_fd(td, fd, &arg);
+	if (error == 0) td->td_retval[0] = 0;
+	if (previous != SIGDEFERSTOP_VAL_NCHG) sigallowstop_impl(previous);
+	return (error);
+}
+
+static int
+door_sys_client_export(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_client_export arg;
+    int fd, error, result, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    error = door_client_export_fd(td, fd, &arg, &result);
+    if (error == 0)
+        td->td_retval[0] = result;
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_send_once_cap_array(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_cap_array_send arg;
+    int fd, error, previous;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dicas_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    error = door_sys_range(td, arg.dicas_data, arg.dicas_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.dicas_entries,
+            (uint64_t)arg.dicas_count * sizeof(struct door_cap_array_entry));
+    if (error != 0)
+        return (error);
+    previous = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = door_send_once_cap_array_fd(td, fd, &arg);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    return (error);
+}
+
+static int
+door_sys_cap_array(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_cap_array arg;
+    int fd, error, result, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    if (uptr > UINTPTR_MAX - sizeof(arg))
+        return (EFAULT);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dica_version != DOOR_ABI_VERSION || arg.dica_reserved != 0 ||
+        arg.dica_operation < DOOR_CAP_ARRAY_CREATE ||
+        arg.dica_operation > DOOR_CAP_ARRAY_UNPACK)
+        return (EINVAL);
+    if (arg.dica_count > DOOR_CAP_ARRAY_MAX || arg.dica_capacity > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    if (arg.dica_operation == DOOR_CAP_ARRAY_CREATE) {
+        if (fd != -1 || arg.dica_capacity != 0 ||
+            (arg.dica_count == 0) != (arg.dica_entries == 0))
+            return (EINVAL);
+    } else if (arg.dica_count != 0 ||
+        (arg.dica_operation == DOOR_CAP_ARRAY_INFO &&
+        (arg.dica_entries != 0 || arg.dica_capacity != 0)) ||
+        (arg.dica_operation == DOOR_CAP_ARRAY_UNPACK &&
+        (arg.dica_capacity == 0) != (arg.dica_entries == 0)))
+        return (EINVAL);
+    uint64_t bytes = (uint64_t)(arg.dica_operation == DOOR_CAP_ARRAY_CREATE ?
+        arg.dica_count : arg.dica_capacity) * sizeof(struct door_cap_array_entry);
+    if (arg.dica_entries > UINTPTR_MAX - bytes)
+        return (EINVAL);
+    error = door_sys_range(td, arg.dica_entries, bytes);
+    if (error != 0)
+        return (error);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    if (arg.dica_operation == DOOR_CAP_ARRAY_CREATE) {
+        error = door_cap_array_create_fd(td, &arg, &result);
+        if (error == 0)
+            td->td_retval[0] = result;
+    } else if (arg.dica_operation == DOOR_CAP_ARRAY_INFO) {
+        error = door_cap_array_count_fd(td, fd, &arg.dica_count);
+        if (error == 0)
+            error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+        if (error == 0)
+            td->td_retval[0] = 0;
+    } else {
+        error = door_cap_array_unpack_fd(td, fd, &arg, (void *)(uintptr_t)uptr);
+        if (error == 0)
+            td->td_retval[0] = 0;
+    }
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_send_possible(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_send_possible arg;
+    int fd, error, result, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.disp_version != DOOR_ABI_VERSION ||
+        (arg.disp_flags & ~DOOR_SEND_POSSIBLE_CREATE) != 0 ||
+        arg.disp_kind > DOOR_SEND_POSSIBLE_COMPLETION ||
+        (arg.disp_flags == 0 && arg.disp_kind != 0) ||
+        arg.disp_state != 0 || arg.disp_error != 0 ||
+        arg.disp_reserved != 0 || arg.disp_endpoint != 0)
+        return (EINVAL);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    if ((arg.disp_flags & DOOR_SEND_POSSIBLE_CREATE) != 0) {
+        error = door_send_possible_watch_fd(td, fd, arg.disp_kind, &result);
+        if (error == 0)
+            td->td_retval[0] = result;
+    } else {
+        error = door_send_possible_status_fd(td, fd, &arg);
+        if (error == 0)
+            error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+        if (error == 0)
+            td->td_retval[0] = 0;
+    }
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_send_once_watch(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_send_once_watch arg;
+    int fd, error, result, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.disow_version != DOOR_ABI_VERSION ||
+        (arg.disow_flags & ~DOOR_SEND_ONCE_WATCH_CREATE) != 0 ||
+        arg.disow_state != 0 || arg.disow_error != 0 || arg.disow_endpoint != 0)
+        return (EINVAL);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    if ((arg.disow_flags & DOOR_SEND_ONCE_WATCH_CREATE) != 0) {
+        error = door_send_once_watch_fd(td, fd, &result);
+        if (error == 0)
+            td->td_retval[0] = result;
+    } else {
+        error = door_send_once_watch_status_fd(td, fd, &arg);
+        if (error == 0)
+            error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+        if (error == 0)
+            td->td_retval[0] = 0;
+    }
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_no_senders_watch(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_no_senders_watch arg;
+    int fd, error, result, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dins_version != DOOR_ABI_VERSION ||
+        (arg.dins_flags & ~DOOR_NO_SENDERS_WATCH_CREATE) != 0 ||
+        arg.dins_state != 0 || arg.dins_error != 0 ||
+        arg.dins_generation != 0 || arg.dins_clients != 0 || arg.dins_reserved != 0)
+        return (EINVAL);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    if (arg.dins_flags == DOOR_NO_SENDERS_WATCH_CREATE) {
+        error = door_no_senders_watch_fd(td, fd, &result);
+        if (error == 0)
+            td->td_retval[0] = result;
+    } else {
+        error = door_no_senders_status_fd(td, fd, &arg);
+        if (error == 0)
+            error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+    }
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+
+static int
+door_sys_endpoint_watch(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_endpoint_watch arg;
+    int fd, error, result, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.diew_version != DOOR_ABI_VERSION ||
+        (arg.diew_flags & ~DOOR_ENDPOINT_WATCH_CREATE) != 0 ||
+        arg.diew_state != 0 || arg.diew_error != 0)
+        return (EINVAL);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    if (arg.diew_flags == DOOR_ENDPOINT_WATCH_CREATE) {
+        error = door_endpoint_watch_fd(td, fd, &result);
+        if (error == 0)
+            td->td_retval[0] = result;
+    } else {
+        error = door_endpoint_status_fd(td, fd, &arg);
+        if (error == 0)
+            error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+    }
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_reply_watch(struct thread *td, long value, long uptr)
+{
+    struct door_ioc_reply_watch arg;
+    int fd, error, stop_prev;
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dirw_version != DOOR_ABI_VERSION || arg.dirw_flags != 0)
+        return (EINVAL);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    error = door_reply_watch_fd(td, fd, &arg);
+    if (error == 0)
+        error = copyout(&arg, (void *)(uintptr_t)uptr, sizeof(arg));
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_receive_backup(struct thread *td, long value, unsigned long uptr, unsigned op)
+{
+    struct door_ioc_receive_backup status;
+    int fd, result, error, previous;
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    if (op == DOOR_SC_RECEIVE_BACKUP_QUERY) {
+        error = door_sys_range(td, uptr, sizeof(status));
+        if (error == 0)
+            error = door_receive_backup_query_fd(td, fd, &status);
+        if (error == 0)
+            error = copyout(&status, (void *)(uintptr_t)uptr, sizeof(status));
+        if (error == 0)
+            td->td_retval[0] = 0;
+        return (error);
+    }
+    if ((td->td_proc->p_flag & P_PPWAIT) != 0)
+        return (EBUSY);
+    previous = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    switch (op) {
+    case DOOR_SC_CALLBACK_BACKUP_CREATE:
+        error = door_callback_backup_create_fd(td, fd, &result);
+        break;
+    case DOOR_SC_CALLBACK_BACKUP_CLAIM:
+        error = door_callback_backup_claim_fd(td, fd, &result);
+        break;
+    case DOOR_SC_RECEIVE_BACKUP_CREATE:
+        error = door_receive_backup_create_fd(td, fd, &result);
+        break;
+    default:
+        error = door_receive_backup_claim_fd(td, fd, &result);
+        break;
+    }
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    if (error == 0)
+        td->td_retval[0] = result;
+    return (error);
+}
+
+static int
+door_sys_callback_right(struct thread *td, long value, bool claim)
+{
+    int fd, result, error, previous;
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    if ((td->td_proc->p_flag & P_PPWAIT) != 0)
+        return (EBUSY);
+    previous = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    error = claim ? door_callback_claim_fd(td, fd, &result) :
+        door_callback_offer_fd(td, fd, &result);
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    if (error == 0)
+        td->td_retval[0] = result;
+    return (error);
+}
+
+static int
+door_sys_callback_control(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_callback_control arg;
+    struct door *door;
+    struct file *fp;
+    int fd, error, previous;
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dicb_operation == DOOR_CALLBACK_CONFIGURE ||
+        arg.dicb_operation == DOOR_CALLBACK_CONFIGURE_POOL) {
+        error = door_sys_range(td, arg.dicb_cookie, 0);
+        if (error != 0)
+            return (error);
+    }
+    error = door_sys_enter(td, fd, arg.dicb_operation == DOOR_CALLBACK_QUERY ?
+        &door_info_rights : &door_service_rights, false,
+        SIGDEFERSTOP_SILENT, &fp, &door, &previous);
+    if (error != 0)
+        return (error);
+    error = door_callback_control(door, td, &arg);
+    door_sys_leave(td, fp, previous);
+    if (error == 0 && arg.dicb_operation == DOOR_CALLBACK_QUERY)
+        error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_receive_right(struct thread *td, long value, bool claim)
+{
+	int error, fd, result, previous;
+
+	error = door_sys_decode_fd(value, &fd);
+	if (error != 0)
+		return (error);
+	/* Never install receiver authority into a vfork-shared file table. */
+	if ((td->td_proc->p_flag & P_PPWAIT) != 0)
+		return (EBUSY);
+	previous = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+	error = claim ? door_receive_claim_fd(td, fd, &result) :
+	    door_receive_offer_fd(td, fd, &result);
+	if (previous != SIGDEFERSTOP_VAL_NCHG)
+		sigallowstop_impl(previous);
+	if (error == 0)
+		td->td_retval[0] = result;
+	return (error);
+}
+
+static int
+door_sys_receive_ool(struct thread *td, long uptr, uint32_t flags,
+    void *record, size_t size)
+{
+    struct door_receive_ool_ctl *ctl;
+    int error;
+
+    if ((flags & DOOR_RECEIVE_MAP_OOL) == 0)
+        return (0);
+    if ((flags & DOOR_RECEIVE_WITH_TRAILER) == 0)
+        return (EINVAL);
+    ctl = (void *)((char *)record + size - sizeof(*ctl));
+    error = door_sys_range(td, (uint64_t)(uintptr_t)uptr, size);
+    if (error == 0)
+        error = door_sys_copyin(td, (void *)((uintptr_t)uptr + size - sizeof(*ctl)),
+            ctl, sizeof(*ctl));
+    if (error == 0 && ctl->droc_capacity > DOOR_MAX_DESC)
+        error = E2BIG;
+    if (error == 0 && ctl->droc_count != 0)
+        error = EINVAL;
+    if (error == 0)
+        error = door_sys_range(td, ctl->droc_ptr,
+            (uint64_t)ctl->droc_capacity * sizeof(struct door_receive_ool));
+    return (error);
+}
+
+static int
+door_sys_persistent_set(struct thread *td, long value, long uptr, unsigned op)
+{
+    struct door_ioc_receive_set_ctl ctl;
+    struct door_ioc_receive_set_wait_ool extended;
+    struct door_ioc_receive_set_wait *argp = &extended.dirswo_receive.dirswt_receive;
+    struct door_ioc_receive *receive = &argp->dirsw_receive.dird_receive;
+    int fd, result, error, previous;
+    bzero(&extended, sizeof(extended));
+    if (op == DOOR_SC_RECEIVE_SET_CREATE) {
+        if (value != 0) return (EINVAL);
+    } else {
+        error = door_sys_decode_fd(value, &fd);
+        if (error != 0) return (error);
+        if (op == DOOR_SC_RECEIVE_SET_CTL) {
+            error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &ctl, sizeof(ctl));
+        } else {
+            error = door_sys_copyin(td, (void *)(uintptr_t)uptr, argp, sizeof(*argp));
+            if (error == 0)
+                error = door_sys_receive_ool(td, uptr, receive->direc_flags, &extended, sizeof(extended));
+            if (error == 0 && (receive->direc_flags & DOOR_RECEIVE_WITH_TRAILER) != 0)
+                error = door_sys_range(td, (uint64_t)(uintptr_t)uptr, sizeof(struct door_ioc_receive_set_wait_trailer));
+            if (error == 0) error = door_sys_range(td, receive->direc_ptr, receive->direc_capacity);
+            if (error == 0 && argp->dirsw_receive.dird_capacity > DOOR_MAX_DESC) error = E2BIG;
+            if (error == 0) error = door_sys_range(td, argp->dirsw_receive.dird_desc_ptr,
+                (uint64_t)argp->dirsw_receive.dird_capacity * sizeof(struct door_kdesc));
+        }
+        if (error != 0) return (error);
+    }
+    if (__predict_false((td->td_proc->p_flag & P_PPWAIT) != 0)) {
+        bool vfork_child;
+        PROC_LOCK(td->td_proc);
+        vfork_child = (td->td_proc->p_flag & P_PPWAIT) != 0;
+        PROC_UNLOCK(td->td_proc);
+        if (vfork_child) return (EBUSY);
+    }
+    previous = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    if (op == DOOR_SC_RECEIVE_SET_CREATE) {
+        error = door_receive_set_create_fd(td, &result);
+        if (error == 0) td->td_retval[0] = result;
+    } else if (op == DOOR_SC_RECEIVE_SET_CTL) {
+        error = door_receive_set_ctl_fd(td, fd, &ctl);
+        /* QUERY is read-only. Mutating operations never copy after commit. */
+        if (error == 0 && ctl.dirsc_op == DOOR_RECEIVE_SET_QUERY)
+            error = copyout(&ctl, (void *)(uintptr_t)uptr, sizeof(ctl));
+        if (error == 0) td->td_retval[0] = 0;
+    } else {
+        error = door_receive_set_wait_fd(td, fd, argp, (void *)(uintptr_t)uptr, &result);
+        if (error == 0) td->td_retval[0] = result;
+    }
+    if (previous != SIGDEFERSTOP_VAL_NCHG) sigallowstop_impl(previous);
+    return (error);
+}
+
+static int
+door_sys_receive_set(struct thread *td, long uptr)
+{
+    struct door_ioc_receive_set_ool extended;
+    struct door_ioc_receive_set *argp = &extended.dirso_receive.dirst_receive;
+    struct door_ioc_receive *receive = &argp->dirs_receive.dird_receive;
+    int error, fd, stop_prev;
+    bzero(&extended, sizeof(extended));
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, argp, sizeof(*argp));
+    if (error == 0)
+        error = door_sys_receive_ool(td, uptr, receive->direc_flags, &extended, sizeof(extended));
+    if (error == 0 && (receive->direc_flags & DOOR_RECEIVE_WITH_TRAILER) != 0)
+        error = door_sys_range(td, (uint64_t)(uintptr_t)uptr, sizeof(struct door_ioc_receive_set_trailer));
+    if (error == 0)
+        error = door_sys_range(td, receive->direc_ptr, receive->direc_capacity);
+    if (error == 0 && argp->dirs_count > DOOR_RECEIVE_SET_MAX)
+        error = E2BIG;
+    if (error == 0)
+        error = door_sys_range(td, argp->dirs_fds, (uint64_t)argp->dirs_count * sizeof(int32_t));
+    if (error == 0 && argp->dirs_receive.dird_capacity > DOOR_MAX_DESC)
+        error = E2BIG;
+    if (error == 0)
+        error = door_sys_range(td, argp->dirs_receive.dird_desc_ptr,
+            (uint64_t)argp->dirs_receive.dird_capacity * sizeof(struct door_kdesc));
+    if (error != 0)
+        return (error);
+    if ((td->td_proc->p_flag & P_PPWAIT) != 0)
+        return (EBUSY);
+    stop_prev = sigdeferstop_impl(SIGDEFERSTOP_EINTR);
+    error = door_receive_set_request(td, argp, (void *)(uintptr_t)uptr, &fd);
+    if (error == 0)
+        td->td_retval[0] = fd;
+    if (stop_prev != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(stop_prev);
+    return (error);
+}
+
+static int
+door_sys_receive(struct thread *td, long value, long uptr, bool descriptors)
+{
+    struct door_ioc_receive_desc_ool extended;
+    struct door_ioc_receive_desc *recordp = &extended.diro_receive.dirt_receive;
+    struct door_ioc_receive *arg;
+    struct door *door;
+    struct file *fp;
+    size_t size;
+    int error, fd, reply_fd, stop_prev;
+
+    arg = &recordp->dird_receive;
+    size = descriptors ? sizeof(*recordp) : sizeof(*arg);
+    bzero(&extended, sizeof(extended));
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, recordp, size);
+    if (error != 0)
+        return (error);
+    if ((arg->direc_flags & DOOR_RECEIVE_WITH_TRAILER) != 0) {
+        if (!descriptors)
+            return (EINVAL);
+        error = door_sys_range(td, (uint64_t)(uintptr_t)uptr, sizeof(struct door_ioc_receive_desc_trailer));
+        if (error != 0)
+            return (error);
+    }
+    if ((arg->direc_flags & DOOR_RECEIVE_MAP_OOL) != 0 && !descriptors)
+        return (EINVAL);
+    error = door_sys_receive_ool(td, uptr, arg->direc_flags, &extended, sizeof(extended));
+    if (error != 0)
+        return (error);
+    error = door_sys_range(td, arg->direc_ptr, arg->direc_capacity);
+    if (error != 0)
+        return (error);
+    if (descriptors) {
+        if (recordp->dird_capacity > DOOR_MAX_DESC)
+            return (E2BIG);
+        error = door_sys_range(td, recordp->dird_desc_ptr,
+            recordp->dird_capacity * sizeof(struct door_kdesc));
+        if (error != 0)
+            return (error);
+    }
+    if ((arg->direc_flags & DOOR_RECEIVE_CLAIM_RIGHTS) != 0 &&
+        (td->td_proc->p_flag & P_PPWAIT) != 0)
+        return (EBUSY);
+    error = door_sys_enter(td, fd, &door_service_rights, false,
+        SIGDEFERSTOP_EINTR, &fp, &door, &stop_prev);
+    if (error != 0)
+        return (error);
+    if ((arg->direc_flags & DOOR_RECEIVE_WITH_TRAILER) != 0) {
+        error = door_receive_request_full(door, td, arg, (void *)(uintptr_t)uptr,
+            &reply_fd, recordp, (arg->direc_flags & DOOR_RECEIVE_MAP_OOL) != 0 ?
+            sizeof(extended) : sizeof(struct door_ioc_receive_desc_trailer), 0);
+    } else {
+        error = door_receive_request(door, td, arg,
+            (void *)(uintptr_t)uptr, &reply_fd, descriptors ? recordp : NULL);
+    }
+    door_sys_leave(td, fp, stop_prev);
+    if (error == 0)
+        td->td_retval[0] = reply_fd;
+    return (error);
+}
+
+static int
 door_sys_call_scalar_direct(struct thread *td, int fd, uint64_t request_ptr,
     size_t request_size, uint64_t reply_ptr, size_t reply_capacity,
     uint64_t recv_desc_ptr, bool auto_map, uint64_t *reply_result_ptr,
@@ -271,6 +1510,153 @@ door_sys_call(struct thread *td, long value, unsigned long arg)
 			    round_page((vm_size_t)call.dic_reply_size));
 	}
 	return (error);
+}
+
+/* Positive status preserves ownership information even for EINTR/EFAULT after
+ * admission, on both ILP32 and LP64. Never expose a restartable syscall error
+ * after consume; reply record copyout occurs inside CALL before FD install. */
+static int
+door_sys_call_ool_consumev(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_call_oolv arg;
+    struct door_ool_batch batch;
+    struct door *door;
+    struct file *fp;
+    bool consumed = false;
+    int error, fd, stop_prev;
+
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dicov_call.dic_version != DOOR_ABI_VERSION ||
+        arg.dicov_call.dic_flags != 0 || arg.dicov_call.dic_call_id != 0 ||
+        arg.dicov_call.dic_reserved2 != 0 || arg.dicov_call.dic_reserved3 != 0 ||
+        arg.dicov_call.dic_send_fd != -1 || arg.dicov_call.dic_recv_fd != -1)
+        return (EINVAL);
+    if (arg.dicov_reserved != 0 ||
+        (arg.dicov_count != 0 && arg.dicov_ranges == 0))
+        return (EINVAL);
+    if (arg.dicov_count > DOOR_OOL_CONSUMEV_MAX ||
+        arg.dicov_call.dic_send_desc_count > DOOR_MAX_DESC - arg.dicov_count ||
+        arg.dicov_call.dic_recv_desc_count > DOOR_MAX_DESC)
+        return (E2BIG);
+    if (arg.dicov_call.dic_request_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    batch.count = arg.dicov_count;
+    error = door_sys_check_call(td, &arg.dicov_call);
+    if (error == 0)
+        error = door_sys_range(td, arg.dicov_ranges,
+            (uint64_t)batch.count * sizeof(batch.ranges[0]));
+    if (error == 0 && batch.count != 0)
+        error = door_sys_copyin(td, (void *)(uintptr_t)arg.dicov_ranges,
+            batch.ranges, batch.count * sizeof(batch.ranges[0]));
+    for (uint32_t i = 0; error == 0 && i < batch.count; i++)
+        error = door_sys_range(td, batch.ranges[i].dor_address, batch.ranges[i].dor_size);
+    if (error != 0)
+        return (error);
+    error = door_sys_enter(td, fd, &door_call_rights, false,
+        SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
+    if (error != 0)
+        return (error);
+    error = door_call_ool_consumev(door, &arg, &batch, td, uptr, &consumed);
+    door_sys_leave(td, fp, stop_prev);
+    KASSERT(error >= 0 && (unsigned)error <= DOOR_CALL_STATUS_MASK,
+        ("invalid CALL consume status"));
+    td->td_retval[0] = (consumed ? DOOR_CALL_CONSUMED : 0) | error;
+    return (0);
+}
+
+static int
+door_sys_call_ool_consume(struct thread *td, long value, unsigned long uptr)
+{
+	struct door_ioc_call_ool arg;
+	struct door *door;
+	struct file *fp;
+	bool consumed = false;
+	int error, fd, stop_prev;
+
+	error = door_sys_decode_fd(value, &fd);
+	if (error != 0)
+		return (error);
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error != 0)
+		return (error);
+	if (arg.dico_call.dic_version != DOOR_ABI_VERSION ||
+	    arg.dico_call.dic_flags != 0 || arg.dico_call.dic_call_id != 0 ||
+	    arg.dico_call.dic_reserved2 != 0 || arg.dico_call.dic_reserved3 != 0 ||
+	    arg.dico_call.dic_send_fd != -1 || arg.dico_call.dic_recv_fd != -1)
+		return (EINVAL);
+	if (arg.dico_call.dic_send_desc_count >= DOOR_MAX_DESC ||
+	    arg.dico_call.dic_recv_desc_count > DOOR_MAX_DESC)
+		return (E2BIG);
+	if (arg.dico_call.dic_request_size > DOOR_FORWARD_DATA_MAX ||
+	    arg.dico_size > DOOR_OOL_DATA_MAX)
+		return (EMSGSIZE);
+	error = door_sys_check_call(td, &arg.dico_call);
+	if (error == 0)
+		error = door_sys_range(td, arg.dico_source, arg.dico_size);
+	if (error != 0)
+		return (error);
+	error = door_sys_enter(td, fd, &door_call_rights, false,
+	    SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
+	if (error != 0)
+		return (error);
+	error = door_call_ool_consume(door, &arg, td, uptr, &consumed);
+	door_sys_leave(td, fp, stop_prev);
+	KASSERT(error >= 0 && (unsigned)error <= DOOR_CALL_STATUS_MASK,
+	    ("invalid CALL consume status"));
+	td->td_retval[0] = (consumed ? DOOR_CALL_CONSUMED : 0) | error;
+	return (0);
+}
+
+/* Positive status prevents replay after accepted MAKE/MOVE and reply failure. */
+static int
+door_sys_call_cap_array(struct thread *td, long value, unsigned long uptr)
+{
+	struct door_ioc_call_cap_array arg;
+	struct door *door;
+	struct file *fp;
+	bool admitted = false;
+	int error, fd, stop_prev;
+
+	error = door_sys_decode_fd(value, &fd);
+	if (error != 0)
+		return (error);
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error != 0)
+		return (error);
+	if (arg.dicac_call.dic_version != DOOR_ABI_VERSION ||
+	    arg.dicac_call.dic_flags != 0 || arg.dicac_call.dic_call_id != 0 ||
+	    arg.dicac_call.dic_reserved2 != 0 || arg.dicac_call.dic_reserved3 != 0 ||
+	    arg.dicac_call.dic_send_fd != -1 || arg.dicac_call.dic_recv_fd != -1 ||
+        arg.dicac_call.dic_send_desc_count != 0 ||
+        arg.dicac_call.dic_send_desc_ptr != 0 || arg.dicac_reserved != 0 ||
+        (arg.dicac_count == 0) != (arg.dicac_entries == 0))
+		return (EINVAL);
+	if (arg.dicac_count > DOOR_CAP_ARRAY_MAX ||
+	    arg.dicac_call.dic_recv_desc_count > DOOR_MAX_DESC)
+		return (E2BIG);
+	if (arg.dicac_call.dic_request_size > DOOR_FORWARD_DATA_MAX)
+		return (EMSGSIZE);
+	error = door_sys_check_call(td, &arg.dicac_call);
+	if (error == 0)
+		error = door_sys_range(td, arg.dicac_entries,
+            (uint64_t)arg.dicac_count * sizeof(struct door_cap_array_entry));
+	if (error != 0)
+		return (error);
+	error = door_sys_enter(td, fd, &door_call_rights, false,
+	    SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
+	if (error != 0)
+		return (error);
+	error = door_call_cap_array(door, &arg, td, uptr, &admitted);
+	door_sys_leave(td, fp, stop_prev);
+	KASSERT(error >= 0 && (unsigned)error <= DOOR_CALL_STATUS_MASK,
+	    ("invalid CALL array status"));
+	td->td_retval[0] = (admitted ? DOOR_CALL_ADMITTED : 0) | error;
+	return (0);
 }
 
 static int
@@ -573,10 +1959,7 @@ door_sys_revoke(struct thread *td, long fd)
 	    SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
 	if (error != 0)
 		return (error);
-	if (!door_is_owner(door, td->td_proc))
-		error = EPERM;
-	else
-		error = door_revoke(door);
+	error = door_revoke_owned(door, td->td_proc);
 	door_sys_leave(td, fp, stop_prev);
 	return (error);
 }
@@ -746,6 +2129,32 @@ door_sys_shm_attach(struct thread *td, long fd, unsigned long uptr)
 }
 
 static int
+door_sys_shm_next(struct thread *td, long fd, unsigned long uptr)
+{
+	struct door_ioc_shm_next arg;
+	struct door *door;
+	struct file *fp;
+	int decoded, error, stop_prev;
+
+	if (uptr == 0)
+		return (EINVAL);
+	error = door_sys_decode_fd(fd, &decoded);
+	if (error != 0)
+		return (error);
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error == 0)
+		error = door_sys_enter(td, decoded, &door_shm_rights, false,
+		    SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
+	if (error == 0) {
+		error = door_shm_next(door, &arg, td);
+		door_sys_leave(td, fp, stop_prev);
+	}
+	if (error == 0)
+		error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
+	return (error);
+}
+
+static int
 door_sys_shm_destroy(struct thread *td, long fd, unsigned long uptr)
 {
 	struct door_ioc_shm_destroy arg;
@@ -828,9 +2237,13 @@ door_sys_oneway(struct thread *td, long value, unsigned long data,
 }
 
 static int
-door_sys_async_call(struct thread *td, long value, unsigned long uptr)
+door_sys_async_call(struct thread *td, long value, unsigned long uptr,
+    bool with_descriptors)
 {
+	struct door_ioc_async_call_desc extended;
 	struct door_ioc_async_call arg;
+	uint64_t desc_ptr;
+	uint32_t count;
 	struct door *door, *target;
 	struct file *fp, *target_fp;
 	int error, fd, stop_prev;
@@ -842,7 +2255,20 @@ door_sys_async_call(struct thread *td, long value, unsigned long uptr)
 	if (error != 0) {
 		return (error);
 	}
-	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	desc_ptr = 0;
+	count = 0;
+	if (with_descriptors) {
+		error = door_sys_copyin(td, (void *)(uintptr_t)uptr,
+		    &extended, sizeof(extended));
+		if (error != 0)
+			return (error);
+		if (extended.diacd_reserved != 0)
+			return (EINVAL);
+		arg = extended.diacd_call;
+		desc_ptr = extended.diacd_desc_ptr;
+		count = extended.diacd_count;
+	} else
+		error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
 	if (error != 0) {
 		return (error);
 	}
@@ -852,6 +2278,14 @@ door_sys_async_call(struct thread *td, long value, unsigned long uptr)
 		return (EINVAL);
 	}
 
+	if (count > DOOR_ASYNC_DESC_MAX)
+		return (E2BIG);
+	if (count != 0 && desc_ptr == 0)
+		return (EINVAL);
+	error = door_sys_range(td, desc_ptr,
+	    (uint64_t)count * sizeof(struct door_kdesc));
+	if (error != 0)
+		return (error);
 	error = door_sys_range(td, arg.diac_request_ptr, arg.diac_request_size);
 	if (error != 0)
 		return (error);
@@ -870,13 +2304,178 @@ door_sys_async_call(struct thread *td, long value, unsigned long uptr)
 			error = EPERM;
 
 		if (error == 0) {
-			error = door_async_call(door, target, &arg, td);
+			error = door_async_call(door, target, &arg, td, desc_ptr, count);
 		}
 
 		fdrop(target_fp, td);
 	}
 	door_sys_leave(td, fp, stop_prev);
 
+	return (error);
+}
+
+static int
+door_sys_async_call_ool_consumev(struct thread *td, long value, unsigned long uptr)
+{
+    struct door_ioc_async_call_oolv arg;
+    struct door_ool_batch batch;
+    const struct door_ioc_async_call *base = &arg.diacov_message.diacd_call;
+    struct door *door, *target;
+    struct file *fp, *target_fp;
+    int error, fd, stop_prev;
+
+    if (uptr == 0)
+        return (EINVAL);
+    error = door_sys_decode_fd(value, &fd);
+    if (error != 0)
+        return (error);
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (base->diac_version != DOOR_ABI_VERSION ||
+        (base->diac_flags & ~DOOR_ASYNC_F_MASK) != 0 || base->diac_reserved != 0 ||
+        base->diac_call_id == 0 || arg.diacov_message.diacd_reserved != 0 ||
+        arg.diacov_reserved != 0 || (arg.diacov_count != 0 && arg.diacov_ranges == 0))
+        return (EINVAL);
+    if (arg.diacov_count > DOOR_OOL_CONSUMEV_MAX ||
+        arg.diacov_message.diacd_count > DOOR_ASYNC_DESC_MAX - arg.diacov_count)
+        return (E2BIG);
+    if (base->diac_request_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    error = door_sys_range(td, base->diac_request_ptr, base->diac_request_size);
+    if (error == 0)
+        error = door_sys_range(td, arg.diacov_message.diacd_desc_ptr,
+            (uint64_t)arg.diacov_message.diacd_count * sizeof(struct door_kdesc));
+    batch.count = arg.diacov_count;
+    if (error == 0)
+        error = door_sys_range(td, arg.diacov_ranges,
+            (uint64_t)batch.count * sizeof(batch.ranges[0]));
+    if (error == 0 && batch.count != 0)
+        error = door_sys_copyin(td, (void *)(uintptr_t)arg.diacov_ranges,
+            batch.ranges, batch.count * sizeof(batch.ranges[0]));
+    for (uint32_t i = 0; error == 0 && i < batch.count; i++)
+        error = door_sys_range(td, batch.ranges[i].dor_address, batch.ranges[i].dor_size);
+    if (error != 0)
+        return (error);
+    error = door_sys_enter(td, fd, &door_call_rights, false,
+        SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
+    if (error != 0)
+        return (error);
+    error = door_file_get_ref(td, base->diac_completion_fd, &door_service_rights,
+        &target_fp, &target);
+    if (error == 0) {
+        if (!door_is_owner(target, td->td_proc))
+            error = EPERM;
+        else
+            error = door_async_call_ool_consumev(door, target, &arg, &batch, td);
+        fdrop(target_fp, td);
+    }
+    door_sys_leave(td, fp, stop_prev);
+    if (error == 0)
+        td->td_retval[0] = 0;
+    return (error);
+}
+
+static int
+door_sys_async_call_ool_consume(struct thread *td, long value, unsigned long uptr)
+{
+	struct door_ioc_async_call_ool arg;
+	const struct door_ioc_async_call *base = &arg.diaco_message.diacd_call;
+	struct door *door, *target;
+	struct file *fp, *target_fp;
+	int error, fd, stop_prev;
+
+	if (uptr == 0)
+		return (EINVAL);
+	error = door_sys_decode_fd(value, &fd);
+	if (error != 0)
+		return (error);
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error != 0)
+		return (error);
+	if (base->diac_version != DOOR_ABI_VERSION ||
+	    (base->diac_flags & ~DOOR_ASYNC_F_MASK) != 0 || base->diac_reserved != 0 ||
+	    base->diac_call_id == 0 || arg.diaco_message.diacd_reserved != 0)
+		return (EINVAL);
+	if (arg.diaco_message.diacd_count >= DOOR_ASYNC_DESC_MAX)
+		return (E2BIG);
+	if (base->diac_request_size > DOOR_FORWARD_DATA_MAX || arg.diaco_size > DOOR_OOL_DATA_MAX)
+		return (EMSGSIZE);
+	error = door_sys_range(td, base->diac_request_ptr, base->diac_request_size);
+	if (error == 0)
+		error = door_sys_range(td, arg.diaco_message.diacd_desc_ptr,
+		    (uint64_t)arg.diaco_message.diacd_count * sizeof(struct door_kdesc));
+	if (error == 0)
+		error = door_sys_range(td, arg.diaco_source, arg.diaco_size);
+	if (error != 0)
+		return (error);
+	error = door_sys_enter(td, fd, &door_call_rights, false,
+	    SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
+	if (error != 0)
+		return (error);
+	error = door_file_get_ref(td, base->diac_completion_fd, &door_service_rights,
+	    &target_fp, &target);
+	if (error == 0) {
+		if (!door_is_owner(target, td->td_proc))
+			error = EPERM;
+		else
+			error = door_async_call_ool_consume(door, target, &arg, td);
+		fdrop(target_fp, td);
+	}
+	door_sys_leave(td, fp, stop_prev);
+	if (error == 0)
+		td->td_retval[0] = 0;
+	return (error);
+}
+
+static int
+door_sys_async_call_cap_array(struct thread *td, long value, unsigned long uptr)
+{
+	struct door_ioc_async_call_cap_array arg;
+	const struct door_ioc_async_call *base = &arg.diaca_call;
+	struct door *door, *target;
+	struct file *fp, *target_fp;
+	int error, fd, stop_prev;
+
+	if (uptr == 0)
+		return (EINVAL);
+	error = door_sys_decode_fd(value, &fd);
+	if (error != 0)
+		return (error);
+	error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+	if (error != 0)
+		return (error);
+	if (base->diac_version != DOOR_ABI_VERSION ||
+	    (base->diac_flags & ~DOOR_ASYNC_F_MASK) != 0 || base->diac_reserved != 0 ||
+	    base->diac_call_id == 0 || arg.diaca_reserved != 0 ||
+        (arg.diaca_count == 0) != (arg.diaca_entries == 0))
+		return (EINVAL);
+	if (arg.diaca_count > DOOR_CAP_ARRAY_MAX)
+		return (E2BIG);
+	if (base->diac_request_size > DOOR_FORWARD_DATA_MAX)
+		return (EMSGSIZE);
+	error = door_sys_range(td, base->diac_request_ptr, base->diac_request_size);
+	if (error == 0)
+		error = door_sys_range(td, arg.diaca_entries,
+		    (uint64_t)arg.diaca_count * sizeof(struct door_cap_array_entry));
+	if (error != 0)
+		return (error);
+	error = door_sys_enter(td, fd, &door_call_rights, false,
+	    SIGDEFERSTOP_SILENT, &fp, &door, &stop_prev);
+	if (error != 0)
+		return (error);
+	error = door_file_get_ref(td, base->diac_completion_fd, &door_service_rights,
+	    &target_fp, &target);
+	if (error == 0) {
+		if (!door_is_owner(target, td->td_proc))
+			error = EPERM;
+		else
+			error = door_async_call_cap_array(door, target, &arg, td);
+		fdrop(target_fp, td);
+	}
+	door_sys_leave(td, fp, stop_prev);
+	if (error == 0)
+		td->td_retval[0] = 0;
 	return (error);
 }
 
@@ -1009,6 +2608,7 @@ door_sys_shm_view(struct thread *td, long value, unsigned long uptr,
     struct door *door;
     struct file *fp;
     int error, fd, stop_prev;
+    bool attached = false;
 
     error = door_sys_decode_fd(value, &fd);
     if (error != 0)
@@ -1018,7 +2618,9 @@ door_sys_shm_view(struct thread *td, long value, unsigned long uptr,
     if (error != 0)
         return (error);
 
-    if (arg.disv_version != DOOR_ABI_VERSION || arg.disv_flags != 0)
+    if (arg.disv_version != DOOR_ABI_VERSION ||
+        (arg.disv_flags != 0 && !(op == DOOR_SC_SHM_VIEW_ATTACH &&
+        arg.disv_flags == DOOR_SHM_VIEW_RECOVER)))
         return (EINVAL);
 
     if (op == DOOR_SC_SHM_VIEW_PUBLISH) {
@@ -1044,18 +2646,18 @@ door_sys_shm_view(struct thread *td, long value, unsigned long uptr,
 
     error = door_shm_view_op(door, &arg, segments, op, td);
     if (error == 0) {
+        attached = op == DOOR_SC_SHM_VIEW_ATTACH;
         error = door_sys_copyout(td, &arg, (void *)(uintptr_t)uptr, sizeof(arg));
         /* Roll back only a committed operation whose output was not delivered. */
         if (error != 0) {
             if (op == DOOR_SC_SHM_VIEW_PUBLISH)
                 (void)door_shm_view_op(door, &arg, NULL,
                     DOOR_SC_SHM_VIEW_DESTROY, td);
-            else if (op == DOOR_SC_SHM_VIEW_ATTACH)
-                (void)door_shm_view_op(door, &arg, NULL,
-                    DOOR_SC_SHM_VIEW_RELEASE, td);
         }
     }
 
+    if (attached)
+        door_shm_view_attach_complete(door, &arg, error == 0);
     door_sys_leave(td, fp, stop_prev);
     return (error);
 }
@@ -1070,6 +2672,12 @@ kern_door(struct thread *td, long op, long arg1, long arg2, long arg3,
 {
 #ifdef DOORFS
 	switch (op) {
+    case DOOR_SC_OOL_CONSUMEV:
+        return (door_sys_ool_consumev(td, arg1));
+    case DOOR_SC_OOL_CREATE:
+        return (door_sys_ool_create(td, arg1));
+    case DOOR_SC_OOL_INFO:
+        return (door_sys_ool_info(td, arg1, arg2));
     case DOOR_SC_SHM_PAIR_WAIT:
     case DOOR_SC_SHM_PAIR_WAKE:
         return (door_sys_shm_pair(td, arg1, arg2, (unsigned int)op));
@@ -1079,8 +2687,94 @@ kern_door(struct thread *td, long op, long arg1, long arg2, long arg3,
     case DOOR_SC_SHM_VIEW_RELEASE:
     case DOOR_SC_SHM_VIEW_DESTROY:
         return (door_sys_shm_view(td, arg1, arg2, (unsigned int)op));
+	case DOOR_SC_CALL_CAP_ARRAY:
+        return (door_sys_call_cap_array(td, arg1, arg2));
+	case DOOR_SC_CALL_OOL_CONSUMEV:
+		return (door_sys_call_ool_consumev(td, arg1, arg2));
+	case DOOR_SC_CALL_OOL_CONSUME:
+		return (door_sys_call_ool_consume(td, arg1, arg2));
 	case DOOR_SC_CALL:
 		return (door_sys_call(td, arg1, arg2));
+	case DOOR_SC_RECEIVE_SET_CREATE:
+	case DOOR_SC_RECEIVE_SET_CTL:
+	case DOOR_SC_RECEIVE_SET_WAIT:
+		return (door_sys_persistent_set(td, arg1, arg2, (unsigned)op));
+	case DOOR_SC_RECEIVE_SET:
+		return (door_sys_receive_set(td, arg1));
+	case DOOR_SC_RECEIVE:
+		return (door_sys_receive(td, arg1, arg2, false));
+    case DOOR_SC_CALLBACK_OFFER:
+        return (door_sys_callback_right(td, arg1, false));
+    case DOOR_SC_CALLBACK_CLAIM:
+        return (door_sys_callback_right(td, arg1, true));
+    case DOOR_SC_CALLBACK_CONTROL:
+        return (door_sys_callback_control(td, arg1, arg2));
+    case DOOR_SC_CALLBACK_BACKUP_CREATE:
+    case DOOR_SC_CALLBACK_BACKUP_CLAIM:
+    case DOOR_SC_RECEIVE_BACKUP_CREATE:
+    case DOOR_SC_RECEIVE_BACKUP_CLAIM:
+    case DOOR_SC_RECEIVE_BACKUP_QUERY:
+        return (door_sys_receive_backup(td, arg1, arg2, op));
+	case DOOR_SC_RECEIVE_OFFER:
+		return (door_sys_receive_right(td, arg1, false));
+	case DOOR_SC_RECEIVE_CLAIM:
+		return (door_sys_receive_right(td, arg1, true));
+	case DOOR_SC_RECEIVE_DESC:
+		return (door_sys_receive(td, arg1, arg2, true));
+	case DOOR_SC_REPLY_EXPORT:
+		return (door_sys_reply_export(td, arg1));
+	case DOOR_SC_NO_SENDERS_SYNC:
+		return (door_sys_no_senders_sync(td, arg1, arg2));
+	case DOOR_SC_SEND_ONCE_OOL_CONSUMEV:
+        return (door_sys_send_once_oolv(td, arg1, arg2));
+	case DOOR_SC_SEND_ONCE_OOL_CONSUME:
+		return (door_sys_send_once_ool(td, arg1, arg2));
+    case DOOR_SC_SEND_ONCE_CREATE:
+    case DOOR_SC_SEND_ONCE_SEND:
+    case DOOR_SC_SEND_ONCE_INFO:
+        return (door_sys_send_once(td, arg1, arg2, op));
+	case DOOR_SC_CLIENT_EXPORT:
+		return (door_sys_client_export(td, arg1, arg2));
+	case DOOR_SC_NO_SENDERS_WATCH:
+		return (door_sys_no_senders_watch(td, arg1, arg2));
+	case DOOR_SC_SEND_ONCE_CAP_ARRAY:
+		return (door_sys_send_once_cap_array(td, arg1, arg2));
+	case DOOR_SC_CAP_ARRAY:
+		return (door_sys_cap_array(td, arg1, arg2));
+	case DOOR_SC_SEND_POSSIBLE:
+		return (door_sys_send_possible(td, arg1, arg2));
+	case DOOR_SC_SEND_ONCE_WATCH:
+		return (door_sys_send_once_watch(td, arg1, arg2));
+	case DOOR_SC_ENDPOINT_WATCH:
+		return (door_sys_endpoint_watch(td, arg1, arg2));
+	case DOOR_SC_REPLY_WATCH:
+		return (door_sys_reply_watch(td, arg1, arg2));
+	case DOOR_SC_FORWARD_CAP_ARRAY:
+        return (door_sys_forward_cap_array(td, arg1));
+	case DOOR_SC_RETURN_CAP_ARRAY:
+        return (door_sys_return_cap_array(td, arg1));
+	case DOOR_SC_RETURN_OOL_CONSUMEV:
+		return (door_sys_return_ool_consumev(td, arg1));
+	case DOOR_SC_RETURN_OOL_CONSUME:
+		return (door_sys_return_ool_consume(td, arg1));
+	case DOOR_SC_REPLY_CAP_ARRAY:
+        return (door_sys_reply_cap_array(td, arg1, arg2));
+	case DOOR_SC_REPLY_OOL_CONSUMEV:
+		return (door_sys_reply_ool_consumev(td, arg1, arg2));
+	case DOOR_SC_REPLY_OOL_CONSUME:
+		return (door_sys_reply_ool_consume(td, arg1, arg2));
+	case DOOR_SC_REPLY_SEND_DESC:
+		return (door_sys_reply_send_desc(td, arg1, arg2));
+	case DOOR_SC_REPLY_SEND:
+		return (door_sys_reply_send(td, arg1, arg2));
+	case DOOR_SC_FORWARD_OOL_CONSUMEV:
+		return (door_sys_forward_ool_consumev(td, arg1));
+	case DOOR_SC_FORWARD_OOL_CONSUME:
+		return (door_sys_forward_ool_consume(td, arg1));
+	case DOOR_SC_FORWARD:
+		return (door_sys_forward(td, arg1, false));
+	case DOOR_SC_FORWARD_RESOURCES:
+		return (door_sys_forward(td, arg1, true));
 	case DOOR_SC_RETURN:
 		return (door_sys_return(td, arg1));
 	case DOOR_SC_FAST_CALL:
@@ -1101,8 +2795,16 @@ kern_door(struct thread *td, long op, long arg1, long arg2, long arg3,
 		return (door_sys_oneway(td, arg1, arg2, arg3));
 	case DOOR_SC_ASYNC_RECV_DESC:
 		return (door_sys_async_recv_desc(td, arg1, arg2));
+	case DOOR_SC_ASYNC_CALL_CAP_ARRAY:
+        return (door_sys_async_call_cap_array(td, arg1, arg2));
+	case DOOR_SC_ASYNC_CALL_OOL_CONSUMEV:
+		return (door_sys_async_call_ool_consumev(td, arg1, arg2));
+	case DOOR_SC_ASYNC_CALL_OOL_CONSUME:
+		return (door_sys_async_call_ool_consume(td, arg1, arg2));
 	case DOOR_SC_ASYNC_CALL:
-		return (door_sys_async_call(td, arg1, arg2));
+		return (door_sys_async_call(td, arg1, arg2, false));
+	case DOOR_SC_ASYNC_CALL_DESC:
+		return (door_sys_async_call(td, arg1, arg2, true));
 	case DOOR_SC_ASYNC_CANCEL:
 		return (door_sys_async_cancel(td, arg1, arg2, (unsigned long)arg3));
 	case DOOR_SC_ASYNC_CANCEL_FULL:
@@ -1129,6 +2831,8 @@ kern_door(struct thread *td, long op, long arg1, long arg2, long arg3,
 		return (door_sys_cred(td, arg1));
 	case DOOR_SC_SHM_CREATE:
 		return (door_sys_shm_create(td, arg1, arg2));
+	case DOOR_SC_SHM_NEXT:
+        return (door_sys_shm_next(td, arg1, arg2));
 	case DOOR_SC_SHM_ATTACH:
 		return (door_sys_shm_attach(td, arg1, arg2));
 	case DOOR_SC_CALL_SHM:

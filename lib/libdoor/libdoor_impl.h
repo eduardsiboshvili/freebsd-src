@@ -50,11 +50,13 @@ enum door_pool_type {
 };
 
 struct door_entry {
+    uint64_t de_receive_epoch;
     int de_fd;
     door_server_procedure_t *de_proc;
     void *de_cookie;
     uint_t de_attributes;
     bool de_revoked;
+    bool de_attach_pending;
     bool de_revoke_pending;
     enum door_pool_type de_pool_type;
     door_xcreate_server_func_t *de_xcreate_server;

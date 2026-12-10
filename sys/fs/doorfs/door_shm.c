@@ -59,6 +59,16 @@ door_shm_pair_reserve(void)
 	}
 }
 
+/* Retired read-only aliases remain loans until the release barrier removes them. */
+#define DOOR_SHM_VIEW_MAX_RETIRED 32U
+struct door_shm_view_mapping {
+    struct door_shm_view_mapping *next;
+    struct vmspace *vm;
+    vm_offset_t addr;
+    uint64_t epoch;
+    pid_t pid;
+};
+
 struct door_shm_view_part {
 	struct door_shm_region *source;
 	vm_ooffset_t offset;
@@ -81,6 +91,8 @@ struct door_shm_region {
 	struct vmspace *dr_consumer_vm;
 	vm_offset_t dr_consumer_addr;
 	uint32_t dr_consumer_flags;
+    uint64_t dr_consumer_epoch; /* cache belongs to one receive generation */
+    bool dr_legacy_consumer_ref; /* independent VM pin, never inferred from VA */
 
 	/* Non-NULL parts distinguish a borrowed page view from an owning region. */
 	struct door_shm_view_part *dr_view_parts;
@@ -91,12 +103,17 @@ struct door_shm_region {
 	uint64_t dr_view_token;
 	pid_t dr_view_creator_pid, dr_view_consumer_pid;
 	bool dr_view_creator_gone, dr_view_used;
+    bool dr_view_creator_server, dr_view_creator_retired;
+    struct door_shm_view_mapping *dr_view_retired;
+    unsigned dr_view_retired_count;
 	pid_t dr_creator_pid;
 
 	/* Wired alias: checking an event under d_lock must never page fault. */
 	vm_offset_t dr_pair_kva;
 	struct cv dr_pair_cv[DOOR_SHM_PAIR_LANES];
 	pid_t dr_pair_consumer_pid;
+    uint64_t dr_pair_consumer_serial;
+    bool dr_pair_creator_retired, dr_pair_creator_server;
 };
 
 static void
@@ -170,6 +187,7 @@ door_shm_region_drop(struct door_shm_region *r)
 			mtx_unlock(&r->dr_view_door->d_lock);
 			door_shm_region_drop(source);
 		}
+		KASSERT(r->dr_view_retired == NULL, ("destroying retired view mappings"));
 		free(r->dr_view_parts, M_DOORFS);
 	}
 
@@ -188,8 +206,9 @@ door_shm_region_drop(struct door_shm_region *r)
 	}
 
 	if (r->dr_consumer_vm != NULL &&
-	    (r->dr_consumer_vm != r->dr_creator_vm ||
-	    r->dr_consumer_addr != r->dr_creator_addr))
+        (r->dr_view_parts == NULL ? r->dr_legacy_consumer_ref :
+        (r->dr_consumer_vm != r->dr_creator_vm ||
+        r->dr_consumer_addr != r->dr_creator_addr)))
 		vmspace_free(r->dr_consumer_vm);
 	if (r->dr_creator_vm != NULL)
 		vmspace_free(r->dr_creator_vm);
@@ -216,6 +235,126 @@ door_shm_find_locked(struct door *door, uint64_t id)
 			return (r);
 	}
 	return (NULL);
+}
+
+/* Reservations and legacy attach outside d_lock must finish before a
+ * receive generation can change. Stable views retain their loan and alias ledger. */
+bool
+door_shm_transfer_idle_locked(struct door *door)
+{
+    struct door_shm_region *r;
+    unsigned count = 0;
+    mtx_assert(&door->d_lock, MA_OWNED);
+    TAILQ_FOREACH(r, &door->d_shm_regions, dr_link) {
+        count++;
+        if (r->dr_attach_pending != 0 ||
+            (r->dr_view_parts != NULL &&
+            (r->dr_view_state == DOOR_SHM_VIEW_MAPPING ||
+            r->dr_view_state == DOOR_SHM_VIEW_RELEASING ||
+            r->dr_view_retired_count >= DOOR_SHM_VIEW_MAX_RETIRED)) ||
+            ((r->dr_flags & DOOR_SHM_F_PAIR) != 0 &&
+            r->dr_pair_consumer_serial == UINT64_MAX))
+            return (false);
+    }
+    return (count == door->d_shm_region_count);
+}
+
+bool
+door_shm_transfer_ready_locked(struct door *door, struct thread *td)
+{
+    struct door_shm_region *r;
+    if (!door_shm_transfer_idle_locked(door))
+        return (false);
+    TAILQ_FOREACH(r, &door->d_shm_regions, dr_link) {
+        /* Loan sources must never gain a server alias. Published/released views
+         * do not represent an outstanding receiver mapping. */
+        if (r->dr_view_parts == NULL &&
+            (r->dr_view_loans != 0 ||
+            (r->dr_view_used && r->dr_consumer_vm == NULL)))
+            continue;
+        if (r->dr_view_parts != NULL &&
+            r->dr_view_state != DOOR_SHM_VIEW_ATTACHED)
+            continue;
+        if (r->dr_consumer_vm != td->td_proc->p_vmspace ||
+            r->dr_consumer_epoch != door->d_receive_epoch)
+            return (false);
+    }
+    return (true);
+}
+
+/* Called before replacing/removing the old owner under list -> d_lock.
+ * Do not wake under door_list_lock; callback notify does that after commit. */
+void
+door_shm_receive_handoff_locked(struct door *door)
+{
+    struct door_shm_region *r;
+    mtx_assert(&door->d_lock, MA_OWNED);
+    TAILQ_FOREACH(r, &door->d_shm_regions, dr_link) {
+        if ((r->dr_flags & DOOR_SHM_F_PAIR) != 0 &&
+            r->dr_pair_creator_server && r->dr_creator_pid == door->d_owner_pid)
+            r->dr_pair_creator_retired = true;
+        if (r->dr_view_parts != NULL && r->dr_view_creator_server &&
+            r->dr_view_creator_pid == door->d_owner_pid)
+            r->dr_view_creator_retired = true;
+    }
+}
+
+void
+door_shm_receive_notify_locked(struct door *door)
+{
+    struct door_shm_region *r;
+    mtx_assert(&door->d_lock, MA_OWNED);
+    TAILQ_FOREACH(r, &door->d_shm_regions, dr_link) {
+        if ((r->dr_flags & DOOR_SHM_F_PAIR) != 0) {
+            for (unsigned lane = 0; lane < DOOR_SHM_PAIR_LANES; lane++)
+                cv_broadcast(&r->dr_pair_cv[lane]);
+        }
+    }
+}
+
+/* Xattach abort retires workers, not the receive owner or its mappings. */
+void
+door_shm_rebind_epoch_locked(struct door *door, uint64_t old_epoch)
+{
+    struct door_shm_region *r;
+    mtx_assert(&door->d_lock, MA_OWNED);
+    TAILQ_FOREACH(r, &door->d_shm_regions, dr_link) {
+        if (r->dr_consumer_epoch == old_epoch)
+            r->dr_consumer_epoch = door->d_receive_epoch;
+    }
+}
+
+int
+door_shm_next(struct door *door, struct door_ioc_shm_next *arg, struct thread *td)
+{
+    struct door_shm_region *r, *selected = NULL;
+    int error;
+    if (arg->disn_version != DOOR_ABI_VERSION || arg->disn_flags != 0 ||
+        arg->disn_reserved != 0)
+        return (EINVAL);
+    error = door_owner_lock(door, td->td_proc);
+    if (error != 0)
+        return (error);
+    TAILQ_FOREACH(r, &door->d_shm_regions, dr_link) {
+        if (!r->dr_dead && r->dr_id > arg->disn_after &&
+            (selected == NULL || r->dr_id < selected->dr_id))
+            selected = r;
+    }
+    if (selected == NULL)
+        error = ENOENT;
+    else {
+        arg->disn_id = selected->dr_id;
+        arg->disn_size = selected->dr_usable_size;
+        arg->disn_region_flags = selected->dr_flags |
+            (selected->dr_view_parts != NULL ? (DOOR_SHM_REGION_VIEW |
+            (selected->dr_view_state << DOOR_SHM_REGION_VIEW_STATE_SHIFT)) :
+            (selected->dr_view_loans != 0 ||
+            (selected->dr_view_used && selected->dr_consumer_vm == NULL)) ?
+            DOOR_SHM_REGION_LOAN_SOURCE : 0);
+        arg->disn_reserved = 0;
+    }
+    mtx_unlock(&door->d_lock);
+    return (error);
 }
 
 static int
@@ -290,6 +429,10 @@ door_shm_create(
 	vm_size_t size;
 	vm_prot_t prot;
 	int error;
+    bool creator_server;
+
+	if (door->d_receive_manual)
+		return (EOPNOTSUPP);
 
 	if (arg->disc_version != DOOR_ABI_VERSION || arg->disc_size == 0 ||
 	    (arg->disc_flags & ~DOOR_SHM_F_MASK) != 0 ||
@@ -317,6 +460,11 @@ door_shm_create(
 		mtx_unlock(&door->d_lock);
 		return (error);
 	}
+    if (door->d_callback_offer != NULL || door->d_callback_needs_attach ||
+        (door->d_receive_backup != NULL && door->d_receive_backup->callback)) {
+        mtx_unlock(&door->d_lock);
+        return (EBUSY);
+    }
 	if (door->d_shm_region_count >= door_max_shm_regions_per_door) {
 		mtx_unlock(&door->d_lock);
 		return (ENOSPC);
@@ -326,6 +474,7 @@ door_shm_create(
 		mtx_unlock(&door->d_lock);
 		return (ENOMEM);
 	}
+    creator_server = door->d_owner_pid == td->td_proc->p_pid;
 	door->d_shm_region_count++;
 	door->d_shm_bytes += size;
 	mtx_unlock(&door->d_lock);
@@ -344,6 +493,7 @@ door_shm_create(
 #endif
 	refcount_init(&r->dr_refs, 1); /* door-list reference */
 	r->dr_creator_pid = td->td_proc->p_pid;
+    r->dr_pair_creator_server = creator_server;
 	r->dr_size = size;
 	r->dr_usable_size = (vm_size_t)arg->disc_size;
 	r->dr_flags = arg->disc_flags;
@@ -409,7 +559,8 @@ door_shm_attach(
 	struct door *door, struct door_ioc_shm_attach *arg, struct thread *td)
 {
 	struct door_shm_region *r;
-	struct vmspace *vm;
+	struct vmspace *vm, *old_vm;
+    uint64_t epoch;
 	vm_offset_t addr;
 	vm_prot_t prot;
 	int error;
@@ -417,10 +568,10 @@ door_shm_attach(
 	if (arg->disa_version != DOOR_ABI_VERSION ||
 	    (arg->disa_flags & ~(DOOR_SHM_F_RW | DOOR_SHM_F_PAIR)) != 0 || arg->disa_region == 0)
 		return (EINVAL);
-	if (!door_is_owner(door, td->td_proc))
-		return (EPERM);
-
-	mtx_lock(&door->d_lock);
+	error = door_owner_lock(door, td->td_proc);
+    if (error != 0)
+        return (error);
+    epoch = door->d_receive_epoch;
 	r = door_shm_find_locked(door, arg->disa_region);
 	if (r == NULL) {
 		mtx_unlock(&door->d_lock);
@@ -450,7 +601,7 @@ door_shm_attach(
 		mtx_unlock(&door->d_lock);
 		return (EACCES);
 	}
-	if (r->dr_consumer_vm != NULL) {
+	if (r->dr_consumer_vm != NULL && r->dr_consumer_epoch == epoch) {
 		if (r->dr_consumer_vm != td->td_proc->p_vmspace) {
 			mtx_unlock(&door->d_lock);
 			return (EBUSY);
@@ -465,7 +616,16 @@ door_shm_attach(
 		mtx_unlock(&door->d_lock);
 		return (0);
 	}
-	if (r->dr_creator_vm == td->td_proc->p_vmspace &&
+	/* A new receive owner gets a distinct local cache mapping even if it
+     * is also the creator. Preserve the legacy same-process alias only
+     * outside transfer setup. */
+    if ((r->dr_flags & DOOR_SHM_F_PAIR) != 0 &&
+        r->dr_pair_consumer_serial == UINT64_MAX) {
+        mtx_unlock(&door->d_lock);
+        return (EOVERFLOW);
+    }
+    if (r->dr_consumer_vm == NULL && !door->d_callback_needs_attach &&
+        r->dr_creator_vm == td->td_proc->p_vmspace &&
 	    (r->dr_flags & DOOR_SHM_F_CONSUMER_RO) == 0) {
 		if ((arg->disa_flags & ~(r->dr_flags & DOOR_SHM_F_RW)) != 0) {
 			mtx_unlock(&door->d_lock);
@@ -475,6 +635,11 @@ door_shm_attach(
 		r->dr_consumer_vm = r->dr_creator_vm;
 		r->dr_consumer_addr = r->dr_creator_addr;
 		r->dr_consumer_flags = r->dr_flags & DOOR_SHM_F_RW;
+        r->dr_legacy_consumer_ref = false;
+        r->dr_consumer_epoch = epoch;
+        if ((r->dr_flags & DOOR_SHM_F_PAIR) != 0) {
+            r->dr_pair_consumer_serial++;
+        }
 		arg->disa_addr = r->dr_consumer_addr;
 		arg->disa_size = r->dr_usable_size;
 		arg->disa_uniquifier = door->d_uniquifier;
@@ -497,23 +662,41 @@ door_shm_attach(
 
 	mtx_lock(&door->d_lock);
 	r->dr_attach_pending--;
-	if (r->dr_dead || door->d_revoked || r->dr_consumer_vm != NULL) {
+	if (r->dr_dead || door->d_revoked || door->d_receive_epoch != epoch ||
+        (r->dr_consumer_vm != NULL && r->dr_consumer_epoch == epoch)) {
 		/* Snapshot before the final drop: concurrent destroy may own no ref. */
-		error = r->dr_dead ? ENOENT : (door->d_revoked ? EBADF : EBUSY);
+		error = r->dr_dead ? ENOENT : (door->d_revoked ? EBADF :
+            door->d_receive_epoch != epoch ? ESTALE : EBUSY);
 		mtx_unlock(&door->d_lock);
 		(void)kern_munmap(td, addr, r->dr_size);
 		vmspace_free(vm);
 		door_shm_region_drop(r);
 		return (error);
 	}
+    old_vm = r->dr_consumer_vm;
+    if (!r->dr_legacy_consumer_ref) {
+        old_vm = NULL; /* creator alias has no independent VM reference */
+    }
 	r->dr_pair_consumer_pid = td->td_proc->p_pid;
 	r->dr_consumer_vm = vm;
+    r->dr_legacy_consumer_ref = true;
+    r->dr_consumer_epoch = epoch;
+        if ((r->dr_flags & DOOR_SHM_F_PAIR) != 0) {
+            r->dr_pair_consumer_serial++;
+        }
 	r->dr_consumer_addr = addr;
 	r->dr_consumer_flags = arg->disa_flags;
+    if ((r->dr_flags & DOOR_SHM_F_PAIR) != 0) {
+        for (unsigned lane = 0; lane < DOOR_SHM_PAIR_LANES; lane++)
+            cv_broadcast(&r->dr_pair_cv[lane]);
+    }
 	arg->disa_addr = addr;
 	arg->disa_size = r->dr_usable_size;
 	arg->disa_uniquifier = door->d_uniquifier;
 	mtx_unlock(&door->d_lock);
+    if (old_vm != NULL) {
+        vmspace_free(old_vm); /* never release a vmspace under d_lock */
+    }
 	door_shm_region_drop(r); /* temporary lookup reference */
 	return (0);
 }
@@ -530,7 +713,12 @@ door_shm_destroy_handle(
 
 	mtx_lock(&door->d_lock);
 	r = door_shm_find_locked(door, arg->disd_region);
-	if (r == NULL || r->dr_creator_vm != td->td_proc->p_vmspace) {
+	if (r == NULL ||
+        !((r->dr_creator_vm == td->td_proc->p_vmspace &&
+        ((r->dr_flags & DOOR_SHM_F_PAIR) == 0 || !r->dr_pair_creator_retired)) ||
+        ((r->dr_flags & DOOR_SHM_F_PAIR) != 0 && r->dr_pair_creator_retired &&
+        r->dr_consumer_vm == td->td_proc->p_vmspace &&
+        r->dr_consumer_epoch == door->d_receive_epoch))) {
 		mtx_unlock(&door->d_lock);
 		return (r == NULL ? ENOENT : EPERM);
 	}
@@ -597,7 +785,9 @@ door_shm_server_export_locked(struct door_call *call, struct thread *td,
 		return (0);
 	/* Capture pins the object, not export permission: destroy can invalidate
 	 * it before delivery. Existing VM mappings are independent of this id. */
-	if (r->dr_dead || r->dr_consumer_vm != td->td_proc->p_vmspace)
+	if (r->dr_dead || r->dr_consumer_vm != td->td_proc->p_vmspace ||
+        td->td_door_server == NULL ||
+        r->dr_consumer_epoch != td->td_door_server->ds_receive_epoch)
 		return (ENXIO);
 
 	ref->disr_region = r->dr_id;
@@ -606,6 +796,8 @@ door_shm_server_export_locked(struct door_call *call, struct thread *td,
 	*local_ptr = r->dr_consumer_addr + call->dc_shm_offset;
 	return (0);
 }
+
+static void door_shm_view_reap_stale(struct door *);
 
 void
 door_shm_revoke_all(struct door *door)
@@ -630,6 +822,7 @@ door_shm_revoke_all(struct door *door)
 		TAILQ_REMOVE(&list, r, dr_link);
 		door_shm_region_drop(r);
 	}
+    door_shm_view_reap_stale(door);
 }
 
 static bool
@@ -692,6 +885,11 @@ door_shm_view_publish(struct door *door, struct door_ioc_shm_view *arg,
 	total = 0;
 	error = 0;
 	mtx_lock(&door->d_lock);
+    if (door->d_callback_offer != NULL || door->d_callback_needs_attach ||
+        (door->d_receive_backup != NULL && door->d_receive_backup->callback)) {
+        error = EBUSY;
+        goto fail;
+    }
 	if (door->d_revoked || door->d_next_shm_region == 0) {
 		error = door->d_revoked ? EBADF : EOVERFLOW;
 		goto fail;
@@ -781,6 +979,7 @@ door_shm_view_publish(struct door *door, struct door_ioc_shm_view *arg,
 	view->dr_view_state = DOOR_SHM_VIEW_PUBLISHED;
 	view->dr_size = view->dr_usable_size = total;
 	view->dr_view_creator_pid = td->td_proc->p_pid;
+    view->dr_view_creator_server = door->d_owner_pid == td->td_proc->p_pid;
 
 	do {
 		arc4random_buf(&view->dr_view_token, sizeof(view->dr_view_token));
@@ -870,41 +1069,160 @@ fail:
 	return (error);
 }
 
-/* Caller has selected RELEASING under d_lock and owns a temporary view ref. */
+/* No new ownership/mapping operation is allowed in RELEASING. Remove every
+ * tracked server alias before releasing source loans. A failed removal retains
+ * the remaining ledger for retry, never reporting RELEASED early. */
 static int
 door_shm_view_finish_release(struct door *door, struct door_shm_region *view)
 {
-	struct door_shm_region *drop[DOOR_SHM_VIEW_MAX_SEGMENTS];
-	struct vmspace *vm;
-	unsigned int count;
-	int error;
+    struct door_shm_region *drop[DOOR_SHM_VIEW_MAX_SEGMENTS];
+    struct door_shm_view_mapping *old;
+    struct vmspace *vm;
+    vm_offset_t addr;
+    unsigned count;
+    int error;
 
-	vm = view->dr_consumer_vm;
-	error = vm_map_remove(&vm->vm_map, view->dr_consumer_addr,
-		view->dr_consumer_addr + view->dr_size);
-	mtx_lock(&door->d_lock);
-	if (error != KERN_SUCCESS) {
-		view->dr_view_state = DOOR_SHM_VIEW_ATTACHED;
-		mtx_unlock(&door->d_lock);
-		return (EBUSY);
-	}
+    for (;;) {
+        mtx_lock(&door->d_lock);
+        old = view->dr_view_retired;
+        vm = old != NULL ? old->vm : view->dr_consumer_vm;
+        addr = old != NULL ? old->addr : view->dr_consumer_addr;
+        mtx_unlock(&door->d_lock);
+        if (vm == NULL)
+            break;
+        error = vm_map_remove(&vm->vm_map, addr, addr + view->dr_size);
+        mtx_lock(&door->d_lock);
+        if (error != KERN_SUCCESS) {
+            view->dr_view_state = DOOR_SHM_VIEW_ATTACHED;
+            mtx_unlock(&door->d_lock);
+            return (EBUSY);
+        }
+        if (old != NULL) {
+            view->dr_view_retired = old->next;
+            view->dr_view_retired_count--;
+        } else {
+            view->dr_consumer_vm = NULL;
+            view->dr_consumer_addr = 0;
+        }
+        mtx_unlock(&door->d_lock);
+        vmspace_free(vm);
+        if (old != NULL)
+            free(old, M_DOORFS);
+    }
+    mtx_lock(&door->d_lock);
+    count = view->dr_view_count;
+    for (unsigned i = 0; i < count; i++) {
+        drop[i] = view->dr_view_parts[i].source;
+        door_shm_view_unloan_locked(door, drop[i]);
+        view->dr_view_parts[i].source = NULL;
+    }
+    view->dr_view_state = DOOR_SHM_VIEW_RELEASED;
+    mtx_unlock(&door->d_lock);
+    for (unsigned i = 0; i < count; i++)
+        door_shm_region_drop(drop[i]);
+    return (0);
+}
 
-	count = view->dr_view_count;
-	for (unsigned int i = 0; i < count; i++) {
-		drop[i] = view->dr_view_parts[i].source;
-		door_shm_view_unloan_locked(door, drop[i]);
-		view->dr_view_parts[i].source = NULL;
-	}
+/* Revoke cannot leave a stale, unclaimed consumer lease holding a Door cycle.
+ * A current consumer still requires its explicit RELEASE or process exit. */
+static void
+door_shm_view_reap_stale(struct door *door)
+{
+    struct door_shm_region *view;
+    int error;
 
-	view->dr_consumer_vm = NULL;
-	view->dr_consumer_addr = 0;
-	view->dr_view_state = DOOR_SHM_VIEW_RELEASED;
-	mtx_unlock(&door->d_lock);
-	vmspace_free(vm);
-	for (unsigned int i = 0; i < count; i++)
-		door_shm_region_drop(drop[i]);
+    for (;;) {
+        mtx_lock(&door->d_lock);
+        if (!door->d_revoked) {
+            mtx_unlock(&door->d_lock);
+            return;
+        }
+        TAILQ_FOREACH(view, &door->d_shm_regions, dr_link) {
+            if (view->dr_view_parts != NULL &&
+                view->dr_view_state == DOOR_SHM_VIEW_ATTACHED &&
+                view->dr_attach_pending == 0 &&
+                view->dr_consumer_epoch != door->d_receive_epoch)
+                break;
+        }
+        if (view == NULL) {
+            mtx_unlock(&door->d_lock);
+            return;
+        }
+        view->dr_view_state = DOOR_SHM_VIEW_RELEASING;
+        door_shm_region_hold(view);
+        mtx_unlock(&door->d_lock);
+        error = door_shm_view_finish_release(door, view);
+        if (error == 0) {
+            mtx_lock(&door->d_lock);
+            door_shm_remove_locked(door, view);
+            mtx_unlock(&door->d_lock);
+            door_shm_region_drop(view); /* list */
+        }
+        door_shm_region_drop(view); /* operation */
+        if (error != 0)
+            return; /* VM refusal retains loans; never fabricate RELEASED. */
+    }
+}
 
-	return (0);
+/* ATTACH owns its operation reference through output delivery. Copyout failure
+ * removes only the new alias and restores the previous loan/consumer state. */
+void
+door_shm_view_attach_complete(struct door *door, struct door_ioc_shm_view *arg,
+    bool delivered)
+{
+    struct door_shm_region *view;
+    struct door_shm_view_mapping *old = NULL;
+    struct vmspace *vm;
+    vm_offset_t addr;
+    bool removed = false;
+    int error;
+
+    mtx_lock(&door->d_lock);
+    view = door_shm_find_locked(door, arg->disv_id);
+    KASSERT(view != NULL && view->dr_attach_pending == 1,
+        ("missing pending page view attach"));
+    if (delivered) {
+        view->dr_attach_pending = 0;
+        mtx_unlock(&door->d_lock);
+        door_shm_region_drop(view);
+        return;
+    }
+    view->dr_view_state = DOOR_SHM_VIEW_MAPPING;
+    vm = view->dr_consumer_vm;
+    addr = view->dr_consumer_addr;
+    mtx_unlock(&door->d_lock);
+    error = vm_map_remove(&vm->vm_map, addr, addr + view->dr_size);
+    mtx_lock(&door->d_lock);
+    if (error == KERN_SUCCESS) {
+        old = view->dr_view_retired;
+        view->dr_consumer_vm = old != NULL ? old->vm : NULL;
+        view->dr_consumer_addr = old != NULL ? old->addr : 0;
+        view->dr_consumer_epoch = old != NULL ? old->epoch : 0;
+        view->dr_view_consumer_pid = old != NULL ? old->pid : 0;
+        view->dr_view_state = old != NULL ? DOOR_SHM_VIEW_ATTACHED :
+            DOOR_SHM_VIEW_PUBLISHED;
+        if (old != NULL) {
+            view->dr_view_retired = old->next;
+            view->dr_view_retired_count--;
+        } else if (door->d_revoked || (view->dr_view_creator_gone &&
+            !view->dr_view_creator_retired)) {
+            door_shm_remove_locked(door, view);
+            removed = true;
+        }
+    } else {
+        /* Keep the alias/loans pinned if VM teardown refuses the rollback. */
+        view->dr_view_state = DOOR_SHM_VIEW_ATTACHED;
+    }
+    view->dr_attach_pending = 0;
+    mtx_unlock(&door->d_lock);
+    if (error == KERN_SUCCESS)
+        vmspace_free(vm);
+    if (old != NULL)
+        free(old, M_DOORFS);
+    if (removed)
+        door_shm_region_drop(view);
+    door_shm_region_drop(view);
+    door_shm_view_reap_stale(door);
 }
 
 int
@@ -913,8 +1231,10 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 	struct thread *td)
 {
 	struct door_shm_region *view;
+    struct door_shm_view_mapping *saved = NULL;
 	struct vmspace *vm;
 	vm_offset_t addr;
+    uint64_t epoch;
 	bool removed;
 	int error;
 
@@ -925,8 +1245,13 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 	if (op == DOOR_SC_SHM_VIEW_PUBLISH)
 		return (door_shm_view_publish(door, arg, segments, td));
 
-	if (arg->disv_id == 0 || arg->disv_token == 0)
+	if (arg->disv_id == 0 ||
+        (arg->disv_token == 0 && !(op == DOOR_SC_SHM_VIEW_ATTACH &&
+        arg->disv_flags == DOOR_SHM_VIEW_RECOVER)))
 		return (EINVAL);
+    if (op == DOOR_SC_SHM_VIEW_ATTACH) {
+        saved = malloc(sizeof(*saved), M_DOORFS, M_WAITOK | M_ZERO);
+    }
 
 	removed = false;
 	error = 0;
@@ -935,8 +1260,10 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 		 * Never take door_list_lock from door_is_owner() under d_lock.
 		 * Cleanup operations below retain their post-revoke permissions. */
 		error = door_owner_lock(door, td->td_proc);
-		if (error != 0)
+		if (error != 0) {
+            free(saved, M_DOORFS);
 			return (error);
+        }
 	} else {
 		mtx_lock(&door->d_lock);
 	}
@@ -946,7 +1273,9 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 		goto unlock;
 	}
 
-	if (view->dr_view_token != arg->disv_token) {
+	if (view->dr_view_token != arg->disv_token &&
+        !(op == DOOR_SC_SHM_VIEW_ATTACH &&
+        arg->disv_flags == DOOR_SHM_VIEW_RECOVER && arg->disv_token == 0)) {
 		error = ESTALE;
 		goto unlock;
 	}
@@ -954,13 +1283,15 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 	switch (op) {
 	case DOOR_SC_SHM_VIEW_QUERY:
 		if (view->dr_creator_vm != td->td_proc->p_vmspace &&
-			view->dr_view_consumer_pid != td->td_proc->p_pid) {
+			(view->dr_view_consumer_pid != td->td_proc->p_pid ||
+            view->dr_consumer_epoch != door->d_receive_epoch)) {
 			error = EPERM;
 			goto unlock;
 		}
 
 		door_shm_view_result(view, arg);
-		if (view->dr_consumer_vm != td->td_proc->p_vmspace)
+		if (view->dr_consumer_vm != td->td_proc->p_vmspace ||
+            view->dr_consumer_epoch != door->d_receive_epoch)
 			arg->disv_addr = 0;
 		goto unlock;
 	case DOOR_SC_SHM_VIEW_ATTACH:
@@ -969,51 +1300,95 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 			goto unlock;
 		}
 
-		if (view->dr_view_state != DOOR_SHM_VIEW_PUBLISHED) {
-			error = EBUSY;
-			goto unlock;
-		}
-
-		view->dr_view_state = DOOR_SHM_VIEW_MAPPING;
-		view->dr_view_consumer_pid = td->td_proc->p_pid;
-		door_shm_region_hold(view);
-		mtx_unlock(&door->d_lock);
-		error = door_shm_view_map(view, td, &vm, &addr);
-		mtx_lock(&door->d_lock);
-		if (error == 0) {
-			view->dr_consumer_vm = vm;
-			view->dr_consumer_addr = addr;
-			view->dr_view_state = DOOR_SHM_VIEW_ATTACHED;
-			door_shm_view_result(view, arg);
-		} else {
-			view->dr_view_state = DOOR_SHM_VIEW_PUBLISHED;
-			view->dr_view_consumer_pid = 0;
-			if (door->d_revoked) {
-				door_shm_remove_locked(door, view);
-				removed = true;
-			}
-		}
-
-		/* Revoke during mapping is not a release: a successful attach stays live. */
-		mtx_unlock(&door->d_lock);
-		if (removed)
-			door_shm_region_drop(view); /* list */
-		door_shm_region_drop(view); /* operation */
-		return (error);
+        if (view->dr_attach_pending != 0 ||
+            (view->dr_view_state != DOOR_SHM_VIEW_PUBLISHED &&
+            !(view->dr_view_state == DOOR_SHM_VIEW_ATTACHED &&
+            view->dr_consumer_epoch != door->d_receive_epoch))) {
+            error = EBUSY;
+            goto unlock;
+        }
+        if (view->dr_consumer_vm != NULL &&
+            view->dr_view_retired_count >= DOOR_SHM_VIEW_MAX_RETIRED) {
+            error = EBUSY;
+            goto unlock;
+        }
+        epoch = door->d_receive_epoch;
+        unsigned previous_state = view->dr_view_state;
+        view->dr_attach_pending = 1;
+        view->dr_view_state = DOOR_SHM_VIEW_MAPPING;
+        door_shm_region_hold(view);
+        mtx_unlock(&door->d_lock);
+        error = door_shm_view_map(view, td, &vm, &addr);
+        mtx_lock(&door->d_lock);
+        if (error == 0 && epoch != door->d_receive_epoch) {
+            /* Worker-only Xattach ABORT may advance the epoch during mapping. */
+            mtx_unlock(&door->d_lock);
+            (void)vm_map_remove(&vm->vm_map, addr, addr + view->dr_size);
+            vmspace_free(vm);
+            mtx_lock(&door->d_lock);
+            error = ESTALE;
+        }
+        if (error == 0) {
+            if (view->dr_consumer_vm != NULL) {
+                saved->vm = view->dr_consumer_vm;
+                saved->addr = view->dr_consumer_addr;
+                saved->epoch = view->dr_consumer_epoch;
+                saved->pid = view->dr_view_consumer_pid;
+                saved->next = view->dr_view_retired;
+                view->dr_view_retired = saved;
+                view->dr_view_retired_count++;
+                saved = NULL;
+            }
+            view->dr_consumer_vm = vm;
+            view->dr_consumer_addr = addr;
+            view->dr_consumer_epoch = epoch;
+            view->dr_view_consumer_pid = td->td_proc->p_pid;
+            view->dr_view_state = DOOR_SHM_VIEW_ATTACHED;
+            door_shm_view_result(view, arg);
+        } else {
+            view->dr_attach_pending = 0;
+            view->dr_view_state = previous_state;
+            if ((door->d_revoked || (view->dr_view_creator_gone &&
+            !view->dr_view_creator_retired)) &&
+                previous_state == DOOR_SHM_VIEW_PUBLISHED) {
+                door_shm_remove_locked(door, view);
+                removed = true;
+            }
+        }
+        mtx_unlock(&door->d_lock);
+        if (saved != NULL)
+            free(saved, M_DOORFS);
+        if (removed)
+            door_shm_region_drop(view);
+        if (error != 0) {
+            door_shm_region_drop(view);
+            door_shm_view_reap_stale(door);
+        }
+        return (error);
 	case DOOR_SC_SHM_VIEW_RELEASE:
 		if (view->dr_view_consumer_pid != td->td_proc->p_pid ||
+            view->dr_consumer_epoch != door->d_receive_epoch ||
 			(view->dr_consumer_vm != NULL &&
 			view->dr_consumer_vm != td->td_proc->p_vmspace)) {
 			error = EPERM;
 			goto unlock;
 		}
 
+
 		if (view->dr_view_state == DOOR_SHM_VIEW_RELEASED) {
 			door_shm_view_result(view, arg);
 			goto unlock;
 		}
 
-		if (view->dr_view_state != DOOR_SHM_VIEW_ATTACHED) {
+        /* New wrappers identify their issued alias. Zero remains accepted for
+         * legacy raw callers with current-process consumer authority. */
+        if (arg->disv_addr != 0 &&
+            arg->disv_addr != view->dr_consumer_addr) {
+            error = ESTALE;
+            goto unlock;
+        }
+		if (view->dr_attach_pending != 0 ||
+            view->dr_view_state != DOOR_SHM_VIEW_ATTACHED) {
 			error = EBUSY;
 			goto unlock;
 		}
@@ -1037,7 +1412,11 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 		door_shm_region_drop(view); /* operation */
 		return (error);
 	case DOOR_SC_SHM_VIEW_DESTROY:
-		if (view->dr_creator_vm != td->td_proc->p_vmspace) {
+		if ((view->dr_creator_vm != td->td_proc->p_vmspace ||
+            view->dr_view_creator_retired) &&
+            !(view->dr_view_creator_retired &&
+            view->dr_view_consumer_pid == td->td_proc->p_pid &&
+            view->dr_consumer_epoch == door->d_receive_epoch)) {
 			error = EPERM;
 			goto unlock;
 		}
@@ -1057,9 +1436,22 @@ door_shm_view_op(struct door *door, struct door_ioc_shm_view *arg,
 
 unlock:
 	mtx_unlock(&door->d_lock);
+    if (saved != NULL) {
+        free(saved, M_DOORFS);
+    }
 	if (removed)
 		door_shm_region_drop(view);
 	return (error);
+}
+
+static bool
+door_shm_pair_peer_exited_locked(struct door *door,
+    struct door_shm_region *r, pid_t pid)
+{
+    return ((r->dr_flags & DOOR_SHM_F_PAIR) != 0 &&
+        ((!r->dr_pair_creator_retired && r->dr_creator_pid == pid) ||
+        (r->dr_consumer_epoch == door->d_receive_epoch &&
+        r->dr_pair_consumer_pid == pid)));
 }
 
 /* Called by core's late exit/exec event, after other readers have stopped. */
@@ -1074,11 +1466,11 @@ door_shm_view_exit_pending(struct door *door, pid_t pid)
 	TAILQ_FOREACH(view, &door->d_shm_regions, dr_link) {
 		if ((view->dr_view_parts == NULL &&
 			((view->dr_view_used && view->dr_creator_pid == pid) ||
-			((view->dr_flags & DOOR_SHM_F_PAIR) != 0 &&
-			(view->dr_creator_pid == pid || view->dr_pair_consumer_pid == pid)))) ||
+			door_shm_pair_peer_exited_locked(door, view, pid))) ||
 			(view->dr_view_parts != NULL &&
 			((!view->dr_view_creator_gone && view->dr_view_creator_pid == pid) ||
-			view->dr_view_consumer_pid == pid))) {
+			(view->dr_view_consumer_pid == pid &&
+            view->dr_consumer_epoch == door->d_receive_epoch)))) {
 			pending = true;
 			break;
 		}
@@ -1100,8 +1492,7 @@ door_shm_view_process_exit(struct door *door, pid_t pid)
 		TAILQ_FOREACH(view, &door->d_shm_regions, dr_link) {
 			if (view->dr_view_parts == NULL) {
 				if ((view->dr_view_used && view->dr_creator_pid == pid) ||
-					((view->dr_flags & DOOR_SHM_F_PAIR) != 0 &&
-					(view->dr_creator_pid == pid || view->dr_pair_consumer_pid == pid))) {
+					door_shm_pair_peer_exited_locked(door, view, pid)) {
 					door_shm_remove_locked(door, view);
 					remove = true;
 					break;
@@ -1110,7 +1501,8 @@ door_shm_view_process_exit(struct door *door, pid_t pid)
 				continue;
 			}
 
-			if (view->dr_view_consumer_pid == pid) {
+			if (view->dr_view_consumer_pid == pid &&
+                view->dr_consumer_epoch == door->d_receive_epoch) {
 				if (view->dr_view_state == DOOR_SHM_VIEW_ATTACHED) {
 					view->dr_view_state = DOOR_SHM_VIEW_RELEASING;
 					release = true;
@@ -1132,7 +1524,8 @@ door_shm_view_process_exit(struct door *door, pid_t pid)
 		}
 
 		if (view->dr_view_parts != NULL && view->dr_view_creator_gone &&
-			(view->dr_view_state == DOOR_SHM_VIEW_PUBLISHED ||
+			((view->dr_view_state == DOOR_SHM_VIEW_PUBLISHED &&
+            !view->dr_view_creator_retired) ||
 			view->dr_view_state == DOOR_SHM_VIEW_RELEASED)) {
 			door_shm_remove_locked(door, view);
 			remove = true;
@@ -1156,6 +1549,18 @@ door_shm_view_process_exit(struct door *door, pid_t pid)
 	}
 }
 
+static bool
+door_shm_pair_role_valid_locked(struct door *door, struct door_shm_region *r,
+    struct thread *td, bool creator, uint64_t serial)
+{
+    if (creator)
+        return (!r->dr_pair_creator_retired &&
+            r->dr_creator_vm == td->td_proc->p_vmspace);
+    return (r->dr_consumer_vm == td->td_proc->p_vmspace &&
+        r->dr_consumer_epoch == door->d_receive_epoch &&
+        r->dr_pair_consumer_serial == serial);
+}
+
 /*
  * Shared sequence modification happens before WAKE takes d_lock. WAIT checks
  * that same wired VM-object word while holding d_lock, then atomically drops
@@ -1171,6 +1576,8 @@ door_shm_pair_op(struct door *door, const struct door_ioc_shm_pair *arg,
 	volatile uint32_t *word;
 	sbintime_t deadline;
 	int error;
+    bool creator;
+    uint64_t serial;
 
 	if (arg->disp_version != DOOR_ABI_VERSION || arg->disp_reserved != 0 ||
 		arg->disp_region == 0 || arg->disp_lane >= DOOR_SHM_PAIR_LANES ||
@@ -1202,8 +1609,10 @@ door_shm_pair_op(struct door *door, const struct door_ioc_shm_pair *arg,
 	}
 
 	/* A held Door fd plus a guessed region id never grants peer access. */
-	if (td->td_proc->p_vmspace != r->dr_creator_vm &&
-		td->td_proc->p_vmspace != r->dr_consumer_vm) {
+    creator = !r->dr_pair_creator_retired &&
+        td->td_proc->p_vmspace == r->dr_creator_vm;
+    serial = r->dr_pair_consumer_serial;
+    if (!door_shm_pair_role_valid_locked(door, r, td, creator, serial)) {
 		mtx_unlock(&door->d_lock);
 		return (EPERM);
 	}
@@ -1224,6 +1633,11 @@ door_shm_pair_op(struct door *door, const struct door_ioc_shm_pair *arg,
 			break;
 		}
 
+        if (!door_shm_pair_role_valid_locked(door, r, td, creator, serial)) {
+            error = EPERM;
+            break;
+        }
+
 		if (atomic_load_acq_32(word) != arg->disp_expected)
 			break;
 
@@ -1241,6 +1655,8 @@ door_shm_pair_op(struct door *door, const struct door_ioc_shm_pair *arg,
 		if (error != 0) {
 			if (r->dr_dead || door->d_revoked)
 				error = door->d_revoked ? EBADF : ENOENT;
+            else if (!door_shm_pair_role_valid_locked(door, r, td, creator, serial))
+                error = EPERM;
 			else if (error == EWOULDBLOCK)
 				error = atomic_load_acq_32(word) != arg->disp_expected ?
 					0 : ETIMEDOUT;

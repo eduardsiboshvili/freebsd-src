@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "door_raw.h"
+#include "door_test_probe.h"
 #include "shm_cleanup.h"
 
 static int probe, subject_cpu, controller_cpu, worker_cpu, second_client_cpu;
@@ -37,18 +38,20 @@ phase_open(void)
 {
     cpuset_t set;
     int i;
+    probe = test_doorfs_probe_open();
     ATF_REQUIRE(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1,
         sizeof(set), &set) == 0);
     int cpus[4], count = 0;
     for (i = 0; i < CPU_SETSIZE && count < 4; i++)
         if (CPU_ISSET(i, &set))
             cpus[count++] = i;
-    ATF_REQUIRE_MSG(count == 4, "Phase tests require four available CPUs");
+    if (count != 4) {
+        close(probe);
+        atf_tc_skip("Phase tests require four available CPUs (found %d)", count);
+    }
     subject_cpu = cpus[0]; controller_cpu = cpus[1];
     worker_cpu = cpus[2]; second_client_cpu = cpus[3];
     pin(controller_cpu);
-    probe = open("/dev/door_test", O_RDWR | O_CLOEXEC);
-    ATF_REQUIRE_MSG(probe >= 0, "Build DOORFS_TEST kernel before running this suite");
 }
 static void
 arm(unsigned stage, long tid)
@@ -147,7 +150,7 @@ client_start(struct client *c, pthread_t *t, int fd, int cpu)
 }
 
 struct worker {
-    int fd, mode, result, error;
+    int fd, mode, result, error, target;
     atomic_int bound, received, finish, second, done;
     uint32_t flags;
     char *pages;
@@ -155,6 +158,7 @@ struct worker {
 #define WORK_EMPTY 0
 #define WORK_SHM_FAIL 1
 #define WORK_PAGES 2
+#define WORK_FORWARD 3
 static void *
 worker_run(void *arg)
 {
@@ -171,6 +175,27 @@ worker_run(void *arg)
     if (w->result == -1) {
         if (w->mode == WORK_SHM_FAIL)
             ATF_REQUIRE(raw_op(DOOR_SC_WORKER_EXIT, 0, 0, 0, 0, 0) == 0);
+        atomic_store(&w->done, 1);
+        return (NULL);
+    }
+    if (w->mode == WORK_FORWARD) {
+        struct door_ioc_forward f;
+
+        memset(&f, 0, sizeof(f));
+        f.dif_version = DOOR_ABI_VERSION;
+        f.dif_target_fd = w->target;
+        f.dif_call_id = r.dirs_return.dir_call_id;
+        f.dif_request_ptr = (uintptr_t)input;
+        f.dif_request_size = r.dirs_return.dir_request_size;
+        w->result = (int)raw_op(DOOR_SC_FORWARD, (long)(uintptr_t)&f,
+            0, 0, 0, 0);
+        w->error = errno;
+        ATF_REQUIRE_MSG(w->result == 0,
+            "FORWARD result=%d errno=%d (%s), target=%d call_id=%llu",
+            w->result, w->error, strerror(w->error), w->target,
+            (unsigned long long)f.dif_call_id);
+        atomic_store(&w->received, 1);
+        ATF_REQUIRE_EQ(raw_op(DOOR_SC_WORKER_EXIT, 0, 0, 0, 0, 0), 0);
         atomic_store(&w->done, 1);
         return (NULL);
     }
@@ -679,8 +704,99 @@ ATF_TC_BODY(reply_move_revoke_before_source_close, tc)
     reply_move_revoke(DOOR_TEST_REPLY_MOVE_CLOSE);
 }
 
+static void
+forward_wait_flag(atomic_int *flag, const char *label, int source, int target,
+    unsigned stage, bool revoke_source)
+{
+    struct door_test_inspect a, b;
+    int n;
+
+    for (n = 0; n < 10000; n++) {
+        if (atomic_load(flag))
+            return;
+        usleep(1000);
+    }
+    a = inspect(source);
+    b = inspect(target);
+    atf_tc_fail("forward stage=%u revoke=%d waiting for %s; "
+        "source pending=%u active=%u assigned=%u waiting=%u; "
+        "target pending=%u active=%u assigned=%u waiting=%u",
+        stage, (int)revoke_source, label,
+        a.pending, a.active, a.assigned, a.waiting,
+        b.pending, b.active, b.assigned, b.waiting);
+}
+
+static void
+forward_prepark(unsigned stage, bool revoke_source)
+{
+    struct client c;
+    struct worker relay, backend;
+    pthread_t ct, rt, bt;
+    int source, target, n;
+
+    /* CV_PREPARK exercises the noninterruptible private-CV branch. */
+    source = raw_create(DOOR_ALLOW_FORWARD | DOOR_NO_CANCEL);
+    target = raw_create(DOOR_ALLOW_FORWARD);
+    worker_start(&backend, &bt, target, WORK_EMPTY);
+    memset(&relay, 0, sizeof(relay));
+    relay.fd = source;
+    relay.mode = WORK_FORWARD;
+    relay.target = target;
+    ATF_REQUIRE_EQ(pthread_create(&rt, NULL, worker_run, &relay), 0);
+    forward_wait_flag(&relay.bound, "relay bind", source, target,
+        stage, revoke_source);
+    for (n = 0; n < 10000 && !inspect(source).waiting; n++)
+        usleep(1000);
+    ATF_REQUIRE(n != 10000);
+    client_start(&c, &ct, source, subject_cpu);
+    arm(stage, c.tid);
+    atomic_store(&c.go, 1);
+    phase_entered();
+    forward_wait_flag(&relay.received, "relay forward", source, target,
+        stage, revoke_source);
+    forward_wait_flag(&backend.received, "backend receive", source, target,
+        stage, revoke_source);
+    if (revoke_source)
+        ATF_REQUIRE_EQ(door_revoke(source), 0);
+    atomic_store(&backend.finish, 1);
+    forward_wait_flag(&backend.done, "backend completion", source, target,
+        stage, revoke_source);
+    /* B has published before C can commit its park. The transferred
+     * continuation must retain the early wake on either wait path. */
+    phase_release();
+    ATF_REQUIRE_EQ(pthread_join(ct, NULL), 0);
+    ATF_REQUIRE_EQ(pthread_join(rt, NULL), 0);
+    ATF_REQUIRE_EQ(pthread_join(bt, NULL), 0);
+    ATF_REQUIRE_EQ(c.result, 0);
+    ATF_REQUIRE_EQ(inspect(source).active, 0);
+    ATF_REQUIRE_EQ(inspect(target).active, 0);
+    if (!revoke_source)
+        ATF_REQUIRE_EQ(door_revoke(source), 0);
+    ATF_REQUIRE_EQ(door_revoke(target), 0);
+    ATF_REQUIRE_EQ(close(source), 0);
+    ATF_REQUIRE_EQ(close(target), 0);
+}
+
+ATF_TC(forward_prepark_transfer);
+ATF_TC_HEAD(forward_prepark_transfer, tc)
+{
+    atf_tc_set_md_var(tc, "require.user", "root");
+    atf_tc_set_md_var(tc, "timeout", "90");
+}
+ATF_TC_BODY(forward_prepark_transfer, tc)
+{
+    (void)tc;
+    phase_open();
+    forward_prepark(DOOR_TEST_PREPARK, false);
+    forward_prepark(DOOR_TEST_PREPARK, true);
+    forward_prepark(DOOR_TEST_CV_PREPARK, false);
+    forward_prepark(DOOR_TEST_CV_PREPARK, true);
+    ATF_REQUIRE_EQ(close(probe), 0);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
+    ATF_TP_ADD_TC(tp, forward_prepark_transfer);
     ATF_TP_ADD_TC(tp, async_close_during_reserved_submit);
     ATF_TP_ADD_TC(tp, async_revoke_before_delivery);
     ATF_TP_ADD_TC(tp, prepark_completion_and_revoke);

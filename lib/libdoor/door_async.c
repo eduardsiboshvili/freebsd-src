@@ -530,14 +530,21 @@ door_async_token(const door_async_t *ctx, uint64_t *out)
 }
 
 static int
-door_async_submit_impl(door_async_t *ctx, const void *data, size_t size,
+door_async_submit_impl_batch(door_async_t *ctx, const void *data, size_t size,
     door_async_completion_t *completion,
     door_async_completion_desc_t *completion_desc, void *cookie,
-    uint64_t *id_out)
+    uint64_t *id_out, const struct door_kdesc *request_desc, uint32_t request_count,
+    void *source, size_t source_size, bool consume,
+    const door_cap_array_entry_t *entries, uint_t entry_count, bool array_call,
+    const struct door_ool_range *ranges, uint_t range_count, bool batch_call)
 {
     struct door_async_pending *pending;
     struct door_async_wire *wire;
     struct door_ioc_async_call kernel_call;
+    struct door_ioc_async_call_desc extended;
+    struct door_ioc_async_call_ool ool;
+    struct door_ioc_async_call_oolv oolv;
+    struct door_ioc_async_call_cap_array array;
     uint64_t id;
     size_t length;
     int error, rc;
@@ -550,7 +557,7 @@ door_async_submit_impl(door_async_t *ctx, const void *data, size_t size,
         return (-1);
     }
 
-    if (completion_desc != NULL && !ctx->da_kernel) {
+    if ((completion_desc != NULL || request_count != 0) && !ctx->da_kernel) {
         errno = ENOTSUP;
         return (-1);
     }
@@ -609,8 +616,41 @@ door_async_submit_impl(door_async_t *ctx, const void *data, size_t size,
         kernel_call.diac_request_size = size;
         kernel_call.diac_completion_fd = ctx->da_reply_fd;
 
-        rc = (int)__door_syscall(DOOR_SC_ASYNC_CALL, ctx->da_request_fd,
-            (long)(uintptr_t)&kernel_call, 0, 0, 0);
+        if (batch_call) {
+            memset(&oolv, 0, sizeof(oolv));
+            oolv.diacov_message.diacd_call = kernel_call;
+            oolv.diacov_message.diacd_desc_ptr = (uintptr_t)request_desc;
+            oolv.diacov_message.diacd_count = request_count;
+            oolv.diacov_ranges = (uintptr_t)ranges;
+            oolv.diacov_count = range_count;
+            rc = (int)__door_syscall(DOOR_SC_ASYNC_CALL_OOL_CONSUMEV,
+                ctx->da_request_fd, (long)(uintptr_t)&oolv, 0, 0, 0);
+        } else if (array_call) {
+            memset(&array, 0, sizeof(array));
+            array.diaca_call = kernel_call;
+            array.diaca_entries = (uintptr_t)entries;
+            array.diaca_count = entry_count;
+            rc = (int)__door_syscall(DOOR_SC_ASYNC_CALL_CAP_ARRAY,
+                ctx->da_request_fd, (long)(uintptr_t)&array, 0, 0, 0);
+        } else if (consume) {
+            memset(&ool, 0, sizeof(ool));
+            ool.diaco_message.diacd_call = kernel_call;
+            ool.diaco_message.diacd_desc_ptr = (uintptr_t)request_desc;
+            ool.diaco_message.diacd_count = request_count;
+            ool.diaco_source = (uintptr_t)source;
+            ool.diaco_size = source_size;
+            rc = (int)__door_syscall(DOOR_SC_ASYNC_CALL_OOL_CONSUME,
+                ctx->da_request_fd, (long)(uintptr_t)&ool, 0, 0, 0);
+        } else if (request_count != 0) {
+            memset(&extended, 0, sizeof(extended));
+            extended.diacd_call = kernel_call;
+            extended.diacd_desc_ptr = (uint64_t)(uintptr_t)request_desc;
+            extended.diacd_count = request_count;
+            rc = (int)__door_syscall(DOOR_SC_ASYNC_CALL_DESC, ctx->da_request_fd,
+                (long)(uintptr_t)&extended, 0, 0, 0);
+        } else
+            rc = (int)__door_syscall(DOOR_SC_ASYNC_CALL, ctx->da_request_fd,
+                (long)(uintptr_t)&kernel_call, 0, 0, 0);
     } else {
         memset(wire, 0, sizeof(*wire));
         wire->daw_magic = DOOR_ASYNC_MAGIC;
@@ -654,6 +694,20 @@ fail_alloc:
     return (-1);
 }
 
+static int
+door_async_submit_impl(door_async_t *ctx, const void *data, size_t size,
+    door_async_completion_t *completion,
+    door_async_completion_desc_t *completion_desc, void *cookie,
+    uint64_t *id_out, const struct door_kdesc *request_desc, uint32_t request_count,
+    void *source, size_t source_size, bool consume,
+    const door_cap_array_entry_t *entries, uint_t entry_count, bool array_call)
+{
+    return (door_async_submit_impl_batch(ctx, data, size, completion,
+        completion_desc, cookie, id_out, request_desc, request_count,
+        source, source_size, consume, entries, entry_count, array_call,
+        NULL, 0, false));
+}
+
 int
 door_async_submit(door_async_t *ctx, const void *data, size_t size,
     door_async_completion_t *completion, void *cookie, uint64_t *id_out)
@@ -664,7 +718,7 @@ door_async_submit(door_async_t *ctx, const void *data, size_t size,
     }
 
     return (door_async_submit_impl(ctx, data, size, completion, NULL,
-        cookie, id_out));
+        cookie, id_out, NULL, 0, NULL, 0, false, NULL, 0, false));
 }
 
 int
@@ -677,7 +731,164 @@ door_async_submit_desc(door_async_t *ctx, const void *data, size_t size,
     }
 
     return (door_async_submit_impl(ctx, data, size, NULL, completion,
-        cookie, id_out));
+        cookie, id_out, NULL, 0, NULL, 0, false, NULL, 0, false));
+}
+
+/* MOVE commits when submit succeeds, independently of the eventual reply. */
+int
+door_async_submit_fds(door_async_t *ctx, const void *data, size_t size,
+    const door_desc_t *descriptors, uint_t count,
+    door_async_completion_desc_t *completion, void *cookie, uint64_t *id_out)
+{
+    struct door_kdesc *kernel_desc;
+    uint32_t kernel_count;
+    int error, result;
+
+    if (completion == NULL || count > DOOR_ASYNC_DESC_MAX) {
+        errno = completion == NULL ? EINVAL : E2BIG;
+        return (-1);
+    }
+    if (__door_desc_export(descriptors, count, &kernel_desc, &kernel_count) == -1)
+        return (-1);
+
+    result = door_async_submit_impl(ctx, data, size, NULL, completion,
+        cookie, id_out, kernel_desc, kernel_count, NULL, 0, false, NULL, 0, false);
+    error = errno;
+    free(kernel_desc);
+    errno = error;
+    return (result);
+}
+
+/* Success is admission, not reply success. No fallible user output follows it. */
+int
+door_async_submit_ool_consume(door_async_t *ctx, const void *data, size_t size,
+    void *source, size_t source_size, const door_desc_t *descriptors, uint_t count,
+    door_async_completion_desc_t *completion, void *cookie, uint64_t *id_out)
+{
+    struct door_kdesc *native;
+    uint32_t native_count;
+    uintptr_t start = (uintptr_t)source;
+    int error, result;
+
+    if (id_out != NULL && source_size != 0 && start <= UINTPTR_MAX - source_size &&
+        (uintptr_t)id_out < start + source_size &&
+        (uintptr_t)id_out + sizeof(*id_out) > start) {
+        errno = EINVAL; return (-1);
+    }
+    if (id_out != NULL)
+        *id_out = 0;
+    if (completion == NULL || (source_size != 0 && source == NULL) ||
+        start > UINTPTR_MAX - source_size) {
+        errno = EINVAL; return (-1);
+    }
+    if (source_size > DOOR_OOL_MAX_SIZE || size > DOOR_FORWARD_DATA_MAX) {
+        errno = EMSGSIZE; return (-1);
+    }
+    if (count >= DOOR_ASYNC_DESC_MAX) { errno = E2BIG; return (-1); }
+    if (__door_desc_export(descriptors, count, &native, &native_count) == -1)
+        return (-1);
+    result = door_async_submit_impl(ctx, data, size, NULL, completion, cookie,
+        id_out, native, native_count, source, source_size, true, NULL, 0, false);
+    error = errno;
+    free(native);
+    errno = error;
+    return (result);
+}
+
+/* id_out is published before a completion can race the submitting thread. */
+int
+door_async_submit_cap_array(door_async_t *ctx, const void *data, size_t size,
+    const door_cap_array_entry_t *entries, uint_t count,
+    door_async_completion_desc_t *completion, void *cookie, uint64_t *id_out)
+{
+    uintptr_t output = (uintptr_t)id_out, input = (uintptr_t)entries;
+    size_t bytes = count <= DOOR_CAP_ARRAY_MAX ? count * sizeof(*entries) : 0;
+    uintptr_t metadata = (uintptr_t)data;
+
+    if (id_out != NULL && (output > UINTPTR_MAX - sizeof(*id_out) ||
+        (bytes != 0 && (input > UINTPTR_MAX - bytes ||
+        (output < input + bytes && input < output + sizeof(*id_out)))) ||
+        (size != 0 && (metadata > UINTPTR_MAX - size ||
+        (output < metadata + size && metadata < output + sizeof(*id_out)))))) {
+        errno = EINVAL;
+        return (-1);
+    }
+    if (id_out != NULL)
+        *id_out = 0;
+    if (completion == NULL || (count == 0) != (entries == NULL)) {
+        errno = EINVAL;
+        return (-1);
+    }
+    if (count > DOOR_CAP_ARRAY_MAX) {
+        errno = E2BIG;
+        return (-1);
+    }
+    if (size > DOOR_FORWARD_DATA_MAX) {
+        errno = EMSGSIZE;
+        return (-1);
+    }
+    return (door_async_submit_impl(ctx, data, size, NULL, completion, cookie,
+        id_out, NULL, 0, NULL, 0, false, entries, count, true));
+}
+
+/* Validate overlap before initializing the optional ID output. */
+static bool
+door_async_oolv_overlap(uintptr_t output, uintptr_t input, size_t size)
+{
+    return (size != 0 && (input > UINTPTR_MAX - size ||
+        (output < input + size && input < output + sizeof(uint64_t))));
+}
+
+int
+door_async_submit_ool_consumev(door_async_t *ctx, const void *data, size_t size,
+    const door_ool_source_t *sources, uint_t source_count,
+    const door_desc_t *descriptors, uint_t count,
+    door_async_completion_desc_t *completion, void *cookie, uint64_t *id_out)
+{
+    struct door_ool_range ranges[DOOR_OOL_CONSUMEV_MAX];
+    struct door_kdesc *native;
+    uint32_t native_count;
+    uintptr_t output = (uintptr_t)id_out;
+    int error, result;
+
+    if (id_out != NULL && (output > UINTPTR_MAX - sizeof(*id_out) ||
+        door_async_oolv_overlap(output, (uintptr_t)data, size) ||
+        (source_count <= DOOR_OOL_CONSUMEV_MAX && door_async_oolv_overlap(output,
+        (uintptr_t)sources, (size_t)source_count * sizeof(*sources))) ||
+        (count <= DOOR_ASYNC_DESC_MAX && door_async_oolv_overlap(output,
+        (uintptr_t)descriptors, (size_t)count * sizeof(*descriptors))))) {
+        errno = EINVAL;
+        return (-1);
+    }
+    if (source_count > DOOR_OOL_CONSUMEV_MAX || count > DOOR_ASYNC_DESC_MAX - source_count) {
+        if (id_out != NULL) *id_out = 0;
+        errno = E2BIG; return (-1);
+    }
+    if (source_count != 0 && sources == NULL) {
+        if (id_out != NULL) *id_out = 0;
+        errno = EINVAL; return (-1);
+    }
+    for (uint_t i = 0; i < source_count; i++) {
+        uintptr_t start = (uintptr_t)sources[i].dos_addr;
+        size_t length = sources[i].dos_size;
+        ranges[i] = (struct door_ool_range){ start, length };
+        if ((length != 0 && start > UINTPTR_MAX - length) ||
+            (id_out != NULL && door_async_oolv_overlap(output, start, length))) {
+            errno = EINVAL; return (-1);
+        }
+    }
+    if (id_out != NULL) *id_out = 0;
+    if (completion == NULL) { errno = EINVAL; return (-1); }
+    if (size > DOOR_FORWARD_DATA_MAX) { errno = EMSGSIZE; return (-1); }
+    if (__door_desc_export(descriptors, count, &native, &native_count) == -1)
+        return (-1);
+    result = door_async_submit_impl_batch(ctx, data, size, NULL, completion, cookie,
+        id_out, native, native_count, NULL, 0, false, NULL, 0, false,
+        ranges, source_count, true);
+    error = errno;
+    free(native);
+    errno = error;
+    return (result);
 }
 
 int

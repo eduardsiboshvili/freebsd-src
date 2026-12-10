@@ -148,7 +148,7 @@ __door_entry_lookup(int fd)
 
     pthread_mutex_lock(&__door_lock);
     for (entry = __door_entries; entry != NULL; entry = entry->de_next) {
-        if (entry->de_fd == fd && !entry->de_revoked)
+        if (entry->de_fd == fd && !entry->de_revoked && !entry->de_attach_pending)
             break;
     }
 

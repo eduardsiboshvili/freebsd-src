@@ -304,3 +304,19 @@ door_shm_destroy_handle(door_shm_t *shm)
 
     return (rc);
 }
+
+int
+door_shm_region_next(int fd, uint64_t after, door_shm_region_info_t *info)
+{
+    struct door_ioc_shm_next arg = { .disn_version = DOOR_ABI_VERSION,
+        .disn_after = after };
+    if (fd < 0 || info == NULL) {
+        errno = EINVAL;
+        return (-1);
+    }
+    if (__door_syscall(DOOR_SC_SHM_NEXT, fd, (long)(uintptr_t)&arg, 0, 0, 0) == -1)
+        return (-1);
+    *info = (door_shm_region_info_t){ .dsri_id = arg.disn_id,
+        .dsri_size = arg.disn_size, .dsri_flags = arg.disn_region_flags };
+    return (0);
+}

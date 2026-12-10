@@ -291,7 +291,8 @@ ATF_TC_BODY(copyout_rollback, tc)
     ATF_REQUIRE(mprotect(arg, page, PROT_READ) == 0);
     ATF_REQUIRE_ERRNO(EFAULT, raw_view(fd, DOOR_SC_SHM_VIEW_ATTACH, arg) == -1);
     ATF_REQUIRE(door_shm_view_query(&publisher, &state) == 0);
-    ATF_REQUIRE(state == DOOR_SHM_VIEW_RELEASED);
+    /* Undelivered attach rolls back without ending the producer's loan. */
+    ATF_REQUIRE(state == DOOR_SHM_VIEW_PUBLISHED);
     ATF_REQUIRE(door_shm_view_destroy(&publisher) == 0);
     ATF_REQUIRE(munmap(arg, page) == 0);
     cleanup_source(&shm, false);

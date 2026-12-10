@@ -42,6 +42,11 @@ _Static_assert(sizeof(uint64_t) == 8, "uint64_t stays 64-bit in both ABIs");
 _Static_assert(sizeof(uid_t) == 4 && sizeof(gid_t) == 4 && sizeof(pid_t) == 4,
     "FreeBSD credential scalar widths");
 
+DOOR_ABI_SIZE(struct door_ioc_ool_create, 24);
+DOOR_ABI_OFFSET(struct door_ioc_ool_create, dioc_data_ptr, 8);
+DOOR_ABI_OFFSET(struct door_ioc_ool_create, dioc_size, 16);
+DOOR_ABI_SIZE(struct door_ioc_ool_info, 16);
+DOOR_ABI_OFFSET(struct door_ioc_ool_info, dioi_size, 8);
 DOOR_ABI_SIZE(struct door_ioc_shm_pair, 32);
 DOOR_ABI_OFFSET(struct door_ioc_shm_pair, disp_region, 8);
 DOOR_ABI_OFFSET(struct door_ioc_shm_pair, disp_timeout_ns, 16);
@@ -55,6 +60,17 @@ DOOR_ABI_ALIGN(struct door_kdesc, 4);
 DOOR_ABI_OFFSET(struct door_kdesc, dd_fd, 0);
 DOOR_ABI_OFFSET(struct door_kdesc, dd_flags, 4);
 
+DOOR_ABI_SIZE(struct door_ioc_async_call_desc, 56);
+DOOR_ABI_SIZE(struct door_ioc_async_call_ool, 72);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_ool, diaco_message, 0);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_ool, diaco_source, 56);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_ool, diaco_size, 64);
+DOOR_ABI_ALIGN(struct door_ioc_async_call_desc, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_async_call_desc, diacd_call, 0);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_desc, diacd_desc_ptr, 40);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_desc, diacd_count, 48);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_desc, diacd_reserved, 52);
+
 /* struct door_ioc_async_call */
 DOOR_ABI_SIZE(struct door_ioc_async_call, 40);
 DOOR_ABI_ALIGN(struct door_ioc_async_call, DOOR_ABI_NATIVE(8, 4));
@@ -67,6 +83,182 @@ DOOR_ABI_OFFSET(struct door_ioc_async_call, diac_completion_fd, 32);
 DOOR_ABI_OFFSET(struct door_ioc_async_call, diac_reserved, 36);
 
 /* Async descriptor collection has the same layout in both data models. */
+DOOR_ABI_SIZE(struct door_ioc_receive, 144);
+DOOR_ABI_ALIGN(struct door_ioc_receive, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_ptr, 8);
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_capacity, 16);
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_size, 24);
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_id, 32);
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_cred, 40);
+DOOR_ABI_OFFSET(struct door_ioc_receive, direc_reserved, 140);
+DOOR_ABI_SIZE(struct door_ioc_receive_desc, 160);
+DOOR_ABI_ALIGN(struct door_ioc_receive_desc, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_receive_desc, dird_receive, 0);
+DOOR_ABI_OFFSET(struct door_ioc_receive_desc, dird_desc_ptr, 144);
+DOOR_ABI_OFFSET(struct door_ioc_receive_desc, dird_capacity, 152);
+DOOR_ABI_OFFSET(struct door_ioc_receive_desc, dird_count, 156);
+
+
+DOOR_ABI_SIZE(struct door_ioc_receive_set, 192);
+DOOR_ABI_ALIGN(struct door_ioc_receive_set, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_receive_set, dirs_receive, 0);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set, dirs_fds, 160);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set, dirs_count, 168);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set, dirs_start, 172);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set, dirs_index, 176);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set, dirs_reserved, 180);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set, dirs_endpoint, 184);
+DOOR_ABI_SIZE(door_receive_selection_t, 16);
+DOOR_ABI_ALIGN(door_receive_selection_t, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(door_receive_selection_t, drs_start, 0);
+DOOR_ABI_OFFSET(door_receive_selection_t, drs_index, 4);
+DOOR_ABI_OFFSET(door_receive_selection_t, drs_endpoint_id, 8);
+
+DOOR_ABI_SIZE(struct door_ioc_receive_set_ctl, 40);
+DOOR_ABI_ALIGN(struct door_ioc_receive_set_ctl, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_op, 4);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_endpoint, 8);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_flags, 12);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_cookie, 16);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_generation, 24);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_count, 32);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_ctl, dirsc_reserved, 36);
+DOOR_ABI_SIZE(struct door_ioc_receive_set_wait, 176);
+DOOR_ABI_ALIGN(struct door_ioc_receive_set_wait, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_wait, dirsw_receive, 0);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_wait, dirsw_cookie, 160);
+DOOR_ABI_OFFSET(struct door_ioc_receive_set_wait, dirsw_endpoint, 168);
+DOOR_ABI_SIZE(door_receive_set_source_t, 16);
+DOOR_ABI_OFFSET(door_receive_set_source_t, drss_cookie, 0);
+DOOR_ABI_OFFSET(door_receive_set_source_t, drss_endpoint_id, 8);
+DOOR_ABI_SIZE(door_receive_set_info_t, 16);
+DOOR_ABI_OFFSET(door_receive_set_info_t, drsi_generation, 0);
+DOOR_ABI_OFFSET(door_receive_set_info_t, drsi_count, 8);
+DOOR_ABI_OFFSET(door_receive_set_info_t, drsi_state, 12);
+
+DOOR_ABI_SIZE(struct door_ioc_reply_export, 16);
+DOOR_ABI_ALIGN(struct door_ioc_reply_export, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_reply_export, dire_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_reply_export, dire_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_reply_export, dire_call_id, 8);
+DOOR_ABI_SIZE(struct door_ioc_reply_watch, 16);
+DOOR_ABI_ALIGN(struct door_ioc_reply_watch, 4);
+DOOR_ABI_OFFSET(struct door_ioc_reply_watch, dirw_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_reply_watch, dirw_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_reply_watch, dirw_state, 8);
+DOOR_ABI_OFFSET(struct door_ioc_reply_watch, dirw_error, 12);
+DOOR_ABI_SIZE(door_reply_status_t, 8);
+DOOR_ABI_SIZE(door_ool_t, DOOR_ABI_NATIVE(24, 12));
+DOOR_ABI_ALIGN(door_ool_t, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(door_ool_t, dol_addr, 0);
+DOOR_ABI_OFFSET(door_ool_t, dol_size, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(door_ool_t, dol_fd, DOOR_ABI_NATIVE(16, 8));
+DOOR_ABI_SIZE(door_ool_private_t, DOOR_ABI_NATIVE(24, 12));
+DOOR_ABI_ALIGN(door_ool_private_t, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(door_ool_private_t, dop_addr, 0);
+DOOR_ABI_OFFSET(door_ool_private_t, dop_size, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(door_ool_private_t, dop_fd, DOOR_ABI_NATIVE(16, 8));
+DOOR_ABI_SIZE(struct door_ioc_reply_send_desc, 48);
+DOOR_ABI_SIZE(struct door_ioc_send_possible, 32);
+DOOR_ABI_OFFSET(struct door_ioc_send_possible, disp_kind, 8);
+DOOR_ABI_OFFSET(struct door_ioc_send_possible, disp_error, 16);
+DOOR_ABI_OFFSET(struct door_ioc_send_possible, disp_endpoint, 24);
+DOOR_ABI_SIZE(door_send_possible_status_t, 24);
+DOOR_ABI_SIZE(struct door_ioc_send_once_watch, 24);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_watch, disow_state, 8);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_watch, disow_error, 12);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_watch, disow_endpoint, 16);
+DOOR_ABI_SIZE(door_send_once_watch_status_t, 16);
+DOOR_ABI_SIZE(struct door_ioc_forward_ool, 72);
+DOOR_ABI_OFFSET(struct door_ioc_forward_ool, difo_forward, 0);
+DOOR_ABI_OFFSET(struct door_ioc_forward_ool, difo_source, 56);
+DOOR_ABI_OFFSET(struct door_ioc_forward_ool, difo_size, 64);
+DOOR_ABI_SIZE(struct door_ioc_return_ool, 72);
+DOOR_ABI_OFFSET(struct door_ioc_return_ool, dirt_reply, 0);
+DOOR_ABI_OFFSET(struct door_ioc_return_ool, dirt_call_id, 64);
+DOOR_ABI_SIZE(struct door_ioc_reply_ool, 64);
+DOOR_ABI_OFFSET(struct door_ioc_reply_ool, diroo_reply, 0);
+DOOR_ABI_OFFSET(struct door_ioc_reply_ool, diroo_source, 48);
+DOOR_ABI_OFFSET(struct door_ioc_reply_ool, diroo_size, 56);
+DOOR_ABI_ALIGN(struct door_ioc_reply_send_desc, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_reply_send_desc, dirsd_reply, 0);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send_desc, dirsd_desc_ptr, 32);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send_desc, dirsd_count, 40);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send_desc, dirsd_reserved, 44);
+DOOR_ABI_SIZE(struct door_ioc_reply_send, 32);
+DOOR_ABI_ALIGN(struct door_ioc_reply_send, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_reply_send, dirs_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send, dirs_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send, dirs_status, 8);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send, dirs_reserved, 12);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send, dirs_ptr, 16);
+DOOR_ABI_OFFSET(struct door_ioc_reply_send, dirs_size, 24);
+
+DOOR_ABI_SIZE(door_forward_resource_t, 8);
+DOOR_ABI_OFFSET(door_forward_resource_t, dfr_fd, 0);
+DOOR_ABI_OFFSET(door_forward_resource_t, dfr_flags, 4);
+DOOR_ABI_SIZE(struct door_ioc_endpoint_watch, 16);
+DOOR_ABI_OFFSET(struct door_ioc_endpoint_watch, diew_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_endpoint_watch, diew_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_endpoint_watch, diew_state, 8);
+DOOR_ABI_OFFSET(struct door_ioc_endpoint_watch, diew_error, 12);
+DOOR_ABI_SIZE(struct door_ioc_no_senders_sync, 56);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_sync, 8);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_state, 16);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_error, 20);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_generation, 24);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_issued, 32);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_event_issued, 40);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_clients, 48);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_sync, dins_reserved, 52);
+DOOR_ABI_SIZE(door_no_senders_sync_status_t, 48);
+DOOR_ABI_OFFSET(door_no_senders_sync_status_t, dnss_status, 0);
+DOOR_ABI_OFFSET(door_no_senders_sync_status_t, dnss_issued, 24);
+DOOR_ABI_OFFSET(door_no_senders_sync_status_t, dnss_sync, 32);
+DOOR_ABI_OFFSET(door_no_senders_sync_status_t, dnss_event_issued, 40);
+DOOR_ABI_SIZE(struct door_ioc_client_export, 16);
+DOOR_ABI_OFFSET(struct door_ioc_client_export, dice_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_client_export, dice_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_client_export, dice_reserved, 8);
+DOOR_ABI_SIZE(struct door_ioc_no_senders_watch, 32);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_watch, dins_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_watch, dins_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_watch, dins_state, 8);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_watch, dins_error, 12);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_watch, dins_generation, 16);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_watch, dins_clients, 24);
+DOOR_ABI_OFFSET(struct door_ioc_no_senders_watch, dins_reserved, 28);
+DOOR_ABI_SIZE(door_no_senders_status_t, 24);
+DOOR_ABI_OFFSET(door_no_senders_status_t, dns_state, 0);
+DOOR_ABI_OFFSET(door_no_senders_status_t, dns_error, 4);
+DOOR_ABI_OFFSET(door_no_senders_status_t, dns_generation, 8);
+DOOR_ABI_OFFSET(door_no_senders_status_t, dns_clients, 16);
+DOOR_ABI_OFFSET(door_no_senders_status_t, dns_reserved, 20);
+DOOR_ABI_SIZE(door_endpoint_status_t, 8);
+DOOR_ABI_OFFSET(door_endpoint_status_t, des_state, 0);
+DOOR_ABI_OFFSET(door_endpoint_status_t, des_error, 4);
+
+DOOR_ABI_SIZE(struct door_ioc_forward_resources, 56);
+DOOR_ABI_OFFSET(struct door_ioc_forward_resources, difr_forward, 0);
+DOOR_ABI_OFFSET(struct door_ioc_forward_resources, difr_resources_ptr, 40);
+DOOR_ABI_OFFSET(struct door_ioc_forward_resources, difr_count, 48);
+DOOR_ABI_OFFSET(struct door_ioc_forward_resources, difr_reserved, 52);
+
+DOOR_ABI_SIZE(struct door_ioc_forward, 40);
+DOOR_ABI_ALIGN(struct door_ioc_forward, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_forward, dif_version, 0);
+DOOR_ABI_OFFSET(struct door_ioc_forward, dif_flags, 4);
+DOOR_ABI_OFFSET(struct door_ioc_forward, dif_target_fd, 8);
+DOOR_ABI_OFFSET(struct door_ioc_forward, dif_reserved, 12);
+DOOR_ABI_OFFSET(struct door_ioc_forward, dif_call_id, 16);
+DOOR_ABI_OFFSET(struct door_ioc_forward, dif_request_ptr, 24);
+DOOR_ABI_OFFSET(struct door_ioc_forward, dif_request_size, 32);
+
 DOOR_ABI_SIZE(struct door_ioc_async_recv_desc, 32);
 DOOR_ABI_ALIGN(struct door_ioc_async_recv_desc, DOOR_ABI_NATIVE(8, 4));
 DOOR_ABI_OFFSET(struct door_ioc_async_recv_desc, diard_version, 0);
@@ -139,6 +331,10 @@ DOOR_ABI_OFFSET(struct door_kcred, dc_groups, 36);
 
 /* struct door_ioc_call */
 DOOR_ABI_SIZE(struct door_ioc_call, 88);
+DOOR_ABI_SIZE(struct door_ioc_call_ool, 104);
+DOOR_ABI_OFFSET(struct door_ioc_call_ool, dico_call, 0);
+DOOR_ABI_OFFSET(struct door_ioc_call_ool, dico_source, 88);
+DOOR_ABI_OFFSET(struct door_ioc_call_ool, dico_size, 96);
 DOOR_ABI_ALIGN(struct door_ioc_call, DOOR_ABI_NATIVE(8, 4));
 DOOR_ABI_OFFSET(struct door_ioc_call, dic_version, 0);
 DOOR_ABI_OFFSET(struct door_ioc_call, dic_flags, 4);
@@ -519,6 +715,70 @@ _Static_assert(DOOR_TEST_DRAIN == 0x20005405U, "DOOR_TEST_DRAIN encoding");
 #ifdef DOOR_ABI_CHECK_TEST_INTERFACE
 _Static_assert(DOOR_TEST_OBJECTS == 0x40205406U, "DOOR_TEST_OBJECTS encoding");
 #endif
+
+DOOR_ABI_SIZE(struct door_ioc_send_once_create, 16);
+DOOR_ABI_SIZE(struct door_ioc_send_once_send, 40);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_send, disos_data_ptr, 8);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_send, disos_data_size, 16);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_send, disos_desc_ptr, 24);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_send, disos_desc_count, 32);
+DOOR_ABI_SIZE(struct door_ioc_send_once_info, 24);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_info, disoi_endpoint, 8);
+DOOR_ABI_SIZE(door_send_once_info_t, 16);
+DOOR_ABI_OFFSET(door_send_once_info_t, dsoi_state, 8);
+
+DOOR_ABI_SIZE(struct door_ioc_send_once_ool, 56);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_ool, disoo_message, 0);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_ool, disoo_source, 40);
+DOOR_ABI_OFFSET(struct door_ioc_send_once_ool, disoo_size, 48);
+_Static_assert(DOOR_OOL_CREATE_CONSUME == 4U, "OOL consume flag encoding");
+
+DOOR_ABI_SIZE(struct door_cap_array_entry, 8);
+DOOR_ABI_SIZE(struct door_ioc_cap_array, 32);
+DOOR_ABI_OFFSET(struct door_ioc_cap_array, dica_entries, 8);
+DOOR_ABI_OFFSET(struct door_ioc_cap_array, dica_count, 16);
+DOOR_ABI_OFFSET(struct door_ioc_cap_array, dica_reserved, 24);
+
+DOOR_ABI_SIZE(struct door_ioc_return_cap_array, 48);
+DOOR_ABI_OFFSET(struct door_ioc_return_cap_array, dirtca_reply, 8);
+DOOR_ABI_SIZE(struct door_ioc_reply_cap_array, 40);
+DOOR_ABI_OFFSET(struct door_ioc_reply_cap_array, dirca_entries, 24);
+DOOR_ABI_OFFSET(struct door_ioc_reply_cap_array, dirca_count, 32);
+DOOR_ABI_SIZE(struct door_ioc_async_call_cap_array, 56);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_cap_array, diaca_entries, 40);
+DOOR_ABI_OFFSET(struct door_ioc_async_call_cap_array, diaca_count, 48);
+DOOR_ABI_SIZE(struct door_ioc_call_cap_array, 104);
+DOOR_ABI_OFFSET(struct door_ioc_call_cap_array, dicac_entries, 88);
+DOOR_ABI_OFFSET(struct door_ioc_call_cap_array, dicac_count, 96);
+DOOR_ABI_SIZE(struct door_ioc_cap_array_send, 40);
+DOOR_ABI_OFFSET(struct door_ioc_cap_array_send, dicas_entries, 24);
+DOOR_ABI_OFFSET(struct door_ioc_cap_array_send, dicas_count, 32);
+
+DOOR_ABI_SIZE(struct door_ioc_forward_cap_array, 56);
+DOOR_ABI_ALIGN(struct door_ioc_forward_cap_array, DOOR_ABI_NATIVE(8, 4));
+DOOR_ABI_OFFSET(struct door_ioc_forward_cap_array, difca_forward, 0);
+DOOR_ABI_OFFSET(struct door_ioc_forward_cap_array, difca_entries, 40);
+DOOR_ABI_OFFSET(struct door_ioc_forward_cap_array, difca_count, 48);
+DOOR_ABI_OFFSET(struct door_ioc_forward_cap_array, difca_reserved, 52);
+
+DOOR_ABI_SIZE(struct door_ioc_receive_backup, 16);
+DOOR_ABI_OFFSET(struct door_ioc_receive_backup, dirb_state, 0);
+DOOR_ABI_OFFSET(struct door_ioc_receive_backup, dirb_epoch, 8);
+DOOR_ABI_SIZE(door_receive_backup_status_t, 16);
+DOOR_ABI_OFFSET(door_receive_backup_status_t, drb_epoch, 8);
+
+DOOR_ABI_SIZE(struct door_ioc_callback_control, 32);
+DOOR_ABI_OFFSET(struct door_ioc_callback_control, dicb_epoch, 8);
+DOOR_ABI_OFFSET(struct door_ioc_callback_control, dicb_cookie, 16);
+DOOR_ABI_OFFSET(struct door_ioc_callback_control, dicb_attributes, 24);
+DOOR_ABI_OFFSET(struct door_ioc_callback_control, dicb_reserved, 28);
+
+DOOR_ABI_SIZE(struct door_ioc_shm_next, 40);
+DOOR_ABI_OFFSET(struct door_ioc_shm_next, disn_after, 8);
+DOOR_ABI_OFFSET(struct door_ioc_shm_next, disn_id, 16);
+DOOR_ABI_OFFSET(struct door_ioc_shm_next, disn_size, 24);
+DOOR_ABI_OFFSET(struct door_ioc_shm_next, disn_region_flags, 32);
+DOOR_ABI_SIZE(door_shm_region_info_t, 24);
 
 #undef DOOR_ABI_WIRE
 #undef DOOR_ABI_NATIVE

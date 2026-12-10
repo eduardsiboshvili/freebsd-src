@@ -64,6 +64,7 @@
 #include <sys/eventhandler.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
+#include <sys/door_gc.h>
 #include <sys/filedesc.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
@@ -4316,6 +4317,8 @@ unp_process_defers(void *arg __unused, int pending)
 	}
 }
 
+static uint64_t unp_rights_generation; /* unp_link_rwlock */
+
 static void
 unp_internalize_fp(struct file *fp)
 {
@@ -4326,6 +4329,8 @@ unp_internalize_fp(struct file *fp)
 		unp->unp_file = fp;
 		unp->unp_msgcount++;
 	}
+	atomic_add_int(&fp->f_gc_scm_refs, 1);
+	unp_rights_generation++;
 	unp_rights++;
 	UNP_LINK_WUNLOCK();
 }
@@ -4342,6 +4347,9 @@ unp_externalize_fp(struct file *fp)
 		ret = 1;
 	} else
 		ret = 0;
+	KASSERT(atomic_load_int(&fp->f_gc_scm_refs) != 0, ("SCM GC count underflow"));
+	atomic_subtract_int(&fp->f_gc_scm_refs, 1);
+	unp_rights_generation++;
 	unp_rights--;
 	UNP_LINK_WUNLOCK();
 	return (ret);
@@ -4449,6 +4457,63 @@ unp_gc_scan(struct unpcb *unp, void (*op)(struct filedescent **, int))
 		unp_scan_socket(so, op);
 	}
 	SOCK_UNLOCK(so);
+}
+
+/* Foreign native containers participate without changing UNIX GC's own
+ * msgcount interpretation. Its collector still sees native-held sockets as
+ * external; Door GC takes responsibility for those mixed cycles. */
+static struct mtx unp_rights_snapshot_lock;
+MTX_SYSINIT(unp_rights_snapshot, &unp_rights_snapshot_lock,
+    "unp rights snapshot", MTX_DEF);
+static void (*unp_rights_visitor)(struct file *, void *);
+static void *unp_rights_arg;
+
+static void
+unp_rights_visit(struct filedescent **fds, int count)
+{
+    for (int i = 0; i < count; i++)
+        unp_rights_visitor(fds[i]->fde_file, unp_rights_arg);
+}
+
+void
+unp_gc_rights_lock(void)
+{
+    UNP_LINK_RLOCK();
+}
+
+void
+unp_gc_rights_unlock(void)
+{
+    UNP_LINK_RUNLOCK();
+}
+
+uint64_t
+unp_gc_rights_generation(void)
+{
+    UNP_LINK_LOCK_ASSERT();
+    return (unp_rights_generation);
+}
+
+void
+unp_gc_rights_snapshot(struct file *fp,
+    void (*visit)(struct file *, void *), void *arg)
+{
+    struct unpcb *unp;
+
+    /* Serialize the context adapter; existing UNIX GC uses other callbacks.
+     * No endpoint/foreign-registry locks are held by this caller. */
+    mtx_lock(&unp_rights_snapshot_lock);
+    UNP_LINK_RLOCK();
+    unp = fptounp(fp);
+    if (unp != NULL) {
+        unp_rights_visitor = visit;
+        unp_rights_arg = arg;
+        unp_gc_scan(unp, unp_rights_visit);
+        unp_rights_visitor = NULL;
+        unp_rights_arg = NULL;
+    }
+    UNP_LINK_RUNLOCK();
+    mtx_unlock(&unp_rights_snapshot_lock);
 }
 
 static int unp_recycled;

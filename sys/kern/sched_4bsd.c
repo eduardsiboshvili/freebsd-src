@@ -2396,6 +2396,33 @@ sched_4bsd_shuttle_sleep(struct thread *td, struct thread *peer,
 	return (SCHED_SHUTTLE_OK);
 }
 
+/* Transfer only an existing, unconsumed wait continuation. The caller's
+ * reply-object interlock stabilizes td and the expected channel/owner.
+ * No thread is awakened and no CPU successor is reserved by this operation. */
+static enum sched_shuttle_result
+sched_4bsd_shuttle_retarget(struct thread *td, struct thread *oldpeer,
+    struct thread *newpeer, const void *wchan)
+{
+	struct sched_shuttle *ss;
+
+	if (td == NULL || td == newpeer || wchan == NULL)
+		return (SCHED_SHUTTLE_ABORTED);
+	thread_lock(td);
+	ss = sched_4bsd_shuttle_state(td);
+	if ((ss->ss_state != SCHED_SHUTTLE_PREPARED &&
+	    ss->ss_state != SCHED_SHUTTLE_COMMITTED &&
+	    ss->ss_state != SCHED_SHUTTLE_SLEEPING) ||
+	    ss->ss_pending != 0 || ss->ss_wchan != wchan ||
+	    ss->ss_peer != oldpeer ||
+	    (ss->ss_flags & SCHED_SHUTTLE_F_IDLE_WAIT) != 0) {
+		thread_unlock(td);
+		return (SCHED_SHUTTLE_FALLBACK);
+	}
+	ss->ss_peer = newpeer;
+	thread_unlock(td);
+	return (SCHED_SHUTTLE_OK);
+}
+
 static enum sched_shuttle_result
 sched_4bsd_shuttle_resume_to(struct thread *td, struct thread *owner,
     int flags)

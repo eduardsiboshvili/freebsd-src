@@ -105,8 +105,16 @@ door_info(int fd, door_info_t *out)
 
     out->di_uniquifier = info.di_uniquifier;
     entry = __door_entry_lookup(fd);
-    if (entry != NULL)
-        out->di_proc = (door_ptr_t)(uintptr_t)entry->de_proc;
+    if (entry != NULL && (info.di_flags & DOOR_INFO_LOCAL) != 0) {
+        struct door_ioc_callback_control generation = {
+            .dicb_version = DOOR_ABI_VERSION, .dicb_operation = DOOR_CALLBACK_QUERY };
+        int saved = errno;
+        if (__door_syscall(DOOR_SC_CALLBACK_CONTROL, fd,
+            (long)(uintptr_t)&generation, 0, 0, 0) == 0 &&
+            generation.dicb_epoch == entry->de_receive_epoch)
+            out->di_proc = (door_ptr_t)(uintptr_t)entry->de_proc;
+        errno = saved;
+    }
 
     return (0);
 }

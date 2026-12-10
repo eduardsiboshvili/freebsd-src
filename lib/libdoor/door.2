@@ -1,4 +1,4 @@
-.Dd October 9, 2026
+.Dd November 28, 2026
 .Dt DOOR 2
 .Os
 .Sh NAME
@@ -64,6 +64,334 @@ the caller owns the replacement mapping.
 .It Dv DOOR_SC_ASYNC_CALL
 Submit snapshotted data with a held completion capability and reserved slot.
 The server uses normal RETURN; one terminal completion is scheduled.
+.It Dv DOOR_SC_ASYNC_CALL_DESC
+Submit the additive 56-byte request-descriptor record. Request MOVE commits
+at successful admission, before receiver export and before submit returns.
+.It Dv DOOR_SC_NO_SENDERS_SYNC
+Query owner-authorized client issuance, create a threshold no-senders watch,
+or query extended watch state. Arguments are a signed FD and a pointer to
+.Vt struct door_ioc_no_senders_sync ,
+a fixed 56-byte record shared by native/freebsd32.
+Flags DOOR_NO_SENDERS_SYNC_CREATE return an owned CLOEXEC watch FD with no
+copyout; dins_sync is the minimum issuance count. Flags
+DOOR_NO_SENDERS_SYNC_ISSUANCE query an endpoint using owner + CAP_DOOR_ADMIN.
+Flags zero query a watch using CAP_EVENT. Other flag values are rejected.
+Version is DOOR_ABI_VERSION; output/reserved input fields must be zero, and
+sync must be zero for either query. Query results are copied out without
+consuming or mutating the event.
+.It Dv DOOR_SC_OOL_CREATE
+Create an immutable snapshot using the fixed 24-byte OOL create record.
+DOOR_OOL_CREATE_CONSUME adds strict COW capture and page-aligned source-range
+removal. The FD is reserved before VM mutation. Capture and removal share a VM
+map write lock; success returns the FD without a post-commit user copy. Failure
+preserves the mapping. This flag consumes at creation, not at later IPC send.
+It may combine with REQUIRE_COW but not FORCE_COPY. vfork consume is EBUSY.
+.It Dv DOOR_SC_SEND_ONCE_CREATE
+Mint a general one-message capability from an owned service using ADMIN|CALL.
+The 16-byte create record has version, flags (zero or DOOR_SEND_ONCE_NO_PASS)
+and zero reserved words. Return is a CLOEXEC FD, with no post-commit copyout.
+.It Dv DOOR_SC_SEND_ONCE_SEND
+Submit the 40-byte message record: version, zero flags, data pointer/size,
+descriptor-vector pointer/count and zero reserved word. Requires CALL on the
+send-once FD. Successful admission consumes the shared single-use right and
+returns zero. Rejected admission preserves it and all MOVE sources.
+.It Dv DOOR_SC_CAP_ARRAY
+Selector67 takes signed FD and a fixed32-byte door_ioc_cap_array record:
+version/operation at0/4, entries pointer at8, count/capacity at16/20 and zero
+reserved word at24. Entry layout is8 bytes: signed FD and uint32 disposition.
+ABI13 operations are CREATE1, INFO2 and UNPACK3. Count/capacity are at most1024.
+CREATE requires FD=-1, capacity0 and entries zero iff count0; returns an owned
+container FD without copyout. MOVE commits after installation and before readiness.
+INFO/UNPACK require count0 on input. INFO also requires entries/capacity0.
+UNPACK entries must be zero iff capacity0. It copies out required count on
+EMSGSIZE; on success installs all CLOEXEC entries, copies vector and record,
+and rolls back installation on either copyout failure. Record/vector overlap
+is rejected. freebsd32 uses identical layouts and unsigned pointer decoding.
+Contained rights are references/filecaps, not numeric FD authority. See door(3).
+.It Dv DOOR_SC_SHM_NEXT
+Selector 82 takes signed FD and unsigned input/output pointer. The 40-byte record
+has version/flags at 0/4, after/id/size at 8/16/24 and region flags/reserved at
+32/36. It returns the lowest live region ID above after, or ENOENT. CAP_DOOR_SHM
+and process ownership are required. This query changes no mapping or queue state
+and exposes no process address. It uses the SHM syscall stop/vfork guard.
+.It Dv DOOR_SC_CALLBACK_BACKUP_CREATE
+Selector 80 takes one signed owned callback service FD and returns a CLOEXEC
+one-shot backup. It captures service filecaps without pausing dispatch.
+.It Dv DOOR_SC_CALLBACK_BACKUP_CLAIM
+Selector 81 takes a signed WRITE-capable callback backup FD and returns a
+service FD after owner-exit escrow. Ownership and epoch commit after FD install;
+callback dispatch stays paused until local CONFIGURE/BIND. Manual backup tokens
+are rejected. Both selectors reject vfork-shared state. Backup status uses the
+existing selector 76 and its fixed 16-byte output record.
+.It Dv DOOR_SC_CALLBACK_OFFER
+Selector 77 takes a signed owner service FD and returns a paused callback offer
+FD. New dispatch stops; assigned requests may complete. Final unclaimed close
+resumes dispatch.
+.It Dv DOOR_SC_CALLBACK_CLAIM
+Selector 78 takes a signed offer FD requiring WRITE and returns a claimed service
+FD. It changes owner and receive epoch only when no binding owns a request.
+The queue remains paused until local handler configuration and worker BIND.
+.It Dv DOOR_SC_CALLBACK_CONTROL
+Selector 79 takes signed service FD and unsigned input-record pointer, also in
+freebsd32. The 32-byte record contains version/operation at offsets 0/4,
+epoch/cookie at 8/16, attributes/reserved at 24/28. QUERY requires INFO and copies
+out the record; CONFIGURE and BIND require SERVICE and return status only.
+All operations validate owner authority. CONFIGURE supplies the local cookie
+for a claimed epoch. BIND checks a nonzero epoch before admitting the worker;
+stale epochs return ESTALE. Ordinary claimed-epoch BIND resumes dispatch.
+CONFIGURE_POOL (4) instead stages an xcreate pool, using the attributes word
+for a positive initial worker count. Its BIND operations keep dispatch paused.
+ACTIVATE_POOL (5) opens dispatch only with enough current-epoch bindings.
+ABORT_POOL (6) advances the epoch and retires staged workers without revoking
+the queue. ACTIVATE/ABORT require zero cookie/attributes. CONFIGURE_POOL checks
+room for a rollback epoch before accepting the operation. These operations
+return status only; they do not copy a record out.
+Mutating operations reject vfork-shared state. These selectors retain ABI 13.
+.It Dv DOOR_SC_RECEIVE_BACKUP_CREATE
+Selector 74 takes a signed service FD and returns an owned backup FD.
+Current-owner ADMIN|SERVICE and a passable manual endpoint are required.
+.It Dv DOOR_SC_RECEIVE_BACKUP_CLAIM
+Selector 75 takes a signed backup FD requiring WRITE, installs a service FD
+with captured policy, then atomically restores process receive ownership from
+READY escrow. Failed preparation preserves the backup; no copyout follows commit.
+Create/claim reject vfork children. Registration precedes owner exit.
+.It Dv DOOR_SC_RECEIVE_BACKUP_QUERY
+Selector 76 takes signed backup FD requiring FSTAT and unsigned output pointer.
+The 16-byte output-only door_ioc_receive_backup has state/zero reserved at 0/4
+and receive epoch at 8. LP64/i386 layouts agree; freebsd32 sign-extends the FD
+and zero-extends the pointer. ABI remains 13. See door(3).
+.It Dv DOOR_SC_FORWARD_CAP_ARRAY
+Selector 73 takes one unsigned input-record pointer, including in freebsd32.
+The 56-byte door_ioc_forward_cap_array contains a 40-byte forward prefix:
+version/zero flags at 0/4, signed target FD at 8, zero reserved at 12, current
+call ID at 16, metadata pointer/size at 24/32. Entries pointer is at 40 and
+count/zero reserved at 48/52. LP64/i386 layouts agree; ABI remains 13.
+The record is copied once without copyout. CAP_DOOR_CALL on the destination,
+a valid bound callback and sorted endpoint/reply checks authorize a joint
+array MAKE/MOVE and continuation detach commit. The original completion of a
+root async call is also locked for liveness without requiring server ownership.
+Source/MAKE/completion locks release
+before dispatch with only the target lock retained. No sender FD is installed.
+After source closes finish without locks, request readiness is published.
+Success returns zero: return from the callback. See door(3).
+.It Dv DOOR_SC_RETURN_CAP_ARRAY
+Selector72 takes one unsigned input-record pointer, including in freebsd32.
+The48-byte door_ioc_return_cap_array has nonzero current call ID at0 and
+the40-byte reply-array record at8: version/zero flags at8/12, metadata pointer
+and size at16/24, entries pointer at32, count/zero reserved at40/44. ABI13
+LP64/i386 layouts agree. The record is copied once without copyout.
+A valid current binding supplies reply authority. Source owner/counter and
+endpoint/reply state checks precede joint array and binding commit. Failure
+preserves sources and binding; success returns zero without receiving the next
+request or installing a reply FD. The caller must return from its callback.
+Root async completion belongs to the original client; its liveness, rather
+than server ownership of that endpoint, is required. See door(3).
+.It Dv DOOR_SC_REPLY_CAP_ARRAY
+Selector71 takes signed reply FD and40-byte door_ioc_reply_cap_array: ABI13
+version/zero flags at0/4, metadata pointer/size at8/16, entry pointer at24,
+count/zero reserved at32/36. LP64/freebsd32 layouts agree. Entries are zero
+iff count0; bounds are1024 entries, eight MAKE source endpoints and64 KiB
+metadata. CAP_WRITE is required on the reply FD. The record is copied once
+without copyout, so read-only input is supported. Source ownership/counter
+checks and reply terminal/policy checks precede a joint MAKE/MOVE commit.
+An error preserves sources; success accepts a status-zero reply containing
+one outer array, without installing a sender FD or closing the reply FD.
+Parent service revoke does not invalidate detached rights. See door(3).
+.It Dv DOOR_SC_ASYNC_CALL_CAP_ARRAY
+Selector70 takes signed request FD and56-byte door_ioc_async_call_cap_array:
+base40-byte async CALL at0, entry pointer at40, count at48 and zero reserved
+at52. ABI13 LP64/freebsd32 layouts agree. ID is nonzero, flags are existing
+DOOR_ASYNC_F_* and reserved words are zero. Entries are zero iff count0; limits
+are1024 entries, eight distinct MAKE source endpoints and64 KiB metadata.
+The record is copied in once without copyout; read-only input is supported.
+Request/completion capacity, completion ownership, duplicate ID and MAKE
+authority are checked together before commit. Error preserves MOVE/issuance
+and produces no completion; success is admission even if later delivery fails.
+The array is the sole request resource, without a sender FD. See door(3).
+.It Dv DOOR_SC_CALL_CAP_ARRAY
+Selector69 takes signed target FD and a104-byte door_ioc_call_cap_array record:
+base88-byte CALL at0, entries pointer at88, count at96, zero reserved at100.
+Version is ABI13. Base flags/id/reserved and request descriptor pointer/count
+must be zero; send/receive FD must be-1. Entries are zero iff count0. Bounds are
+1024 entries, eight distinct MAKE sources,64 KiB metadata and1024 reply FDs.
+The new array is the sole request descriptor. Target and MAKE checks precede
+joint commit. Low16 syscall-result bits report errno and bit16 ADMITTED reports
+accepted MAKE/MOVE even on wait/reply failure. After CALL entry these statuses
+are nonnegative and cannot trigger automatic syscall restart. Successful reply
+metadata is copied to the base before FD install; extension fields are input-only.
+A read-only record can therefore admit and then fail reply delivery with EFAULT.
+freebsd32 layout is identical. See door(3).
+.It Dv DOOR_SC_SEND_ONCE_CAP_ARRAY
+Selector68 takes signed send-once FD and a fixed40-byte input-only
+door_ioc_cap_array_send record: version/zero flags at0/4, metadata pointer/size
+at8/16, entry pointer at24, count/zero reserved at32/36. ABI13 and freebsd32
+layout are identical. Entries are zero iff count0; at most1024 entries and
+64 KiB metadata. The array is resource zero and no sender FD is installed.
+COPY_SEND/MOVE_SEND/MOVE_SEND_ONCE/MAKE_SEND are supported; MAKE requires
+owned services with ADMIN|CALL, at most eight distinct source endpoints.
+All fallible capture/owner/limit checks precede joint MAKE/admission commit.
+Failure preserves issuance/MOVE/transport budget. Success returns zero without
+copyout, including when later revoke discards delivery. See door(3).
+.It Dv DOOR_SC_SEND_POSSIBLE
+Selector66 accepts a signed FD and fixed32-byte door_ioc_send_possible record:
+version/flags at0/4, kind/state at8/12, error/reserved at16/20 and endpoint at24.
+Version is ABI13. CREATE flag1 accepts kind0 request or kind1 completion, with
+all output fields zero, and returns the observer FD without copyout. Request
+requires CALL|EVENT on an endpoint or send-once capability; completion requires
+EVENT on a native manual completion endpoint. Flags0 requires CAP_EVENT on the
+watch and copies out status; all input fields except version must be zero.
+Read-only create records are valid. Failed query copyout does not clear readiness.
+WAITING becomes durable READY on capacity or DEAD on endpoint death. Registration
+checks the current predicate under d_lock, with no lost available-slot wakeup.
+Readiness reserves no capacity and does not reflect later refill. Request capacity
+is pending+reserved below4096; completion also needs reserved below256. Observer
+references pin no service/client file or single-use right. freebsd32 uses the
+same record layout and unsigned pointer decode. See door(3) for polling and scope.
+.It Dv DOOR_SC_SEND_ONCE_WATCH
+Selector65 accepts a signed FD and fixed24-byte door_ioc_send_once_watch record:
+version/flags at0/4, state/error at8/12 and endpoint ID at16. Version is ABI13;
+state/error/endpoint are zero on input. CREATE flag1 requires CAP_EVENT on a
+send-once capability and returns a passive watch FD without copyout. Flags0
+requires CAP_EVENT on a watch and copies out its durable status. Read-only create
+records are valid; failed query copyout cannot consume the event.
+A watch does not pin the send-once file or receiver. Final unused close selects
+UNUSED; acceptance selects SENT; receiver death selects DEAD. BUSY death is
+resolved by submit completion, permitting SENT after accepted OOL consume.
+Terminal status never changes. poll/kqueue provide readiness; query is explicit.
+freebsd32 decodes a signed FD and unsigned record pointer with identical layout.
+.It Dv DOOR_SC_FORWARD_OOL_CONSUME
+Selector64 accepts the input-only72-byte door_ioc_forward_ool: existing56-byte
+forward resource record followed by uint64 source at56 and size at64.
+Version is ABI13; flags/reserved fields are zero. CALL on the target FD and
+the current thread's bound callback authorize forwarding; both endpoints opt in.
+A new OOL is resource zero, followed by up to1023 typed COPY/MOVE extras.
+Target capacity and a provisional indexed ID are reserved before strict COW
+capture/removal. Failure preserves callback, source and MOVE ownership.
+VM success accepts ownership; later cancel/revoke may discard delivery but
+cannot change the zero return. No reply FD, sender snapshot FD, receive output
+or late copyout is used. MOVE closes precede dispatch. Original reply policy
+and credentials are retained. vfork is EBUSY. freebsd32 zero-extends the single
+input-record pointer; its wire layout matches LP64.
+.It Dv DOOR_SC_RETURN_OOL_CONSUME
+Selector63 accepts the input-only 72-byte door_ioc_return_ool: 64-byte OOL
+resource reply record followed by uint64 current call ID at offset64.
+Authorization is the calling thread's live bound, delivered callback.
+Version is ABI13; status, flags and reserved words are zero. No reply FD is
+installed and DOOR_ALLOW_DEFER is not required. Preparation failure leaves the
+assignment unchanged. Success consumes source/MOVE ownership, releases the
+assignment and returns zero without receiving another request or copying out.
+Independent cancellation/revoke can discard an accepted reply. Strict COW,
+resource ordering and limits match REPLY_OOL_CONSUME; backend limits also apply.
+SHM, ONEWAY and UNREF are unsupported; data-only async cannot receive resources.
+vfork returns EBUSY. freebsd32 zero-extends the single input-record pointer.
+.It Dv DOOR_SC_REPLY_OOL_CONSUME
+Selector62 accepts the fixed 64-byte door_ioc_reply_ool: the 48-byte resource
+reply record followed by uint64 source at48 and size at56. Status, flags and
+reserved fields must be zero. Requires CAP_WRITE on an explicit reply FD.
+New native OOL is resource zero; up to1023 COPY/MOVE extras follow.
+Reply policy and publication reservation precede strict COW source removal.
+Returned errors preserve mapping/MOVE. Success accepts ownership even when
+concurrent receiver loss discards delivery. No sender FD slot or late copyout
+is needed. Competing publishers return EBUSY during preparation; terminal
+rights return EALREADY. vfork returns EBUSY. freebsd32 decodes a signed FD and
+unsigned record pointer. Bound callback consume uses the separate RETURN_OOL_CONSUME selector.
+.It Dv DOOR_SC_ASYNC_CALL_OOL_CONSUME
+Selector61 accepts72 bytes: existing56-byte async descriptor record followed
+by uint64 source at56 and size at64. Version/flags/nonzero-ID and reserved-zero
+rules are unchanged. Completion ownership and SERVICE rights are required.
+It reserves completion capacity and request capacity/ID before strict COW
+source removal. The provisional ID is not receiver-visible and is released
+on failure or moved into normal queue membership on publication.
+Success returns zero with no copyout and commits source/MOVE ownership;
+all returned errors preserve mapping/MOVE. Post-reservation source death after
+consume schedules a terminal EBADF completion. Completion endpoint death may
+prevent delivery, without changing submit success. freebsd32 decodes signed
+FD and unsigned record pointer. vfork consume is rejected.
+.It Dv DOOR_SC_CALL_OOL_CONSUME
+Selector60 accepts the fixed 104-byte record: base 88-byte CALL, uint64 source
+at88 and size at96. Flags, id and reserved words are zero; send_fd/recv_fd are
+-1. Successful capture consumes the source range after capacity reservation,
+then dispatches normal CALL with new OOL at resource zero. Other resource
+entries are COPY/MOVE extras. ONEWAY/completion endpoints are unsupported.
+After entering CALL the return is nonnegative: low16 bits errno, bit16
+DOOR_CALL_CONSUMED. Errors with that bit set cannot restore source or MOVE
+ownership. Validation/entry errors use ordinary syscall errno with no consume.
+Reply metadata is copied to the base before reply FD installation; no record
+copyout follows installation. Raw callers use the reply descriptor vector;
+record dic_recv_fd remains -1. The status fits one compat32 register and the
+selector decodes signed FD and unsigned record pointer on freebsd32.
+.It Dv DOOR_SC_SEND_ONCE_OOL_CONSUME
+Selector59 submits a fixed 56-byte record: the 40-byte SEND record followed by
+uint64 source and size at offsets40 and48. Resource zero is a new native OOL;
+extra descriptors follow. Endpoint policy/capacity reservation precedes strict
+COW capture and source removal. Any returned error preserves mapping, budget
+and MOVE sources. Successful consume returns zero without copyout, even if
+post-reservation endpoint death discards delivery. No sender FD is installed.
+The source is page-aligned, private anonymous and eligible; no COPY fallback.
+vfork is EBUSY. Signed FD and unsigned record pointer decoding applies on
+freebsd32, as for the other send-once selectors.
+.It Dv DOOR_SC_SEND_ONCE_INFO
+Query a send-once FD with INFO using the 24-byte info record. State, endpoint
+and reserved fields are zero on input. Output is READY, BUSY, SPENT or DEAD,
+and stable endpoint identity. BUSY precedes DEAD while ownership is unresolved.
+The create/send/info selectors take signed FD and
+unsigned record pointer on freebsd32. Message-only manual RECEIVE returns zero
+and sets the output DOOR_RECEIVE_NO_REPLY flag instead of allocating a reply FD.
+.It Dv DOOR_SC_CLIENT_EXPORT
+Create a counted logical client without namespace discovery. Arguments are a
+signed source FD and a pointer to the fixed 16-byte
+.Vt struct door_ioc_client_export .
+Version must be DOOR_ABI_VERSION; flags are zero or DOOR_CLIENT_F_NO_PASS and
+both reserved words must be zero. The caller must own the live endpoint and
+hold CAP_DOOR_ADMIN | CAP_DOOR_CALL on the source. The result is an owned
+CLOEXEC FD returned in the syscall result register, with no post-commit copyout.
+Captured filecaps retain their ioctl/fcntl restrictions and all rights other
+than CAP_DOOR_ADMIN and CAP_DOOR_SERVICE. Source passability is never widened.
+FD reservation precedes the owner/client-count commit.
+.It Dv DOOR_SC_NO_SENDERS_WATCH
+Create a one-shot logical-client zero watch or query an existing watch FD.
+Arguments are a signed FD and a pointer to the fixed 32-byte
+.Vt struct door_ioc_no_senders_watch .
+Input version is DOOR_ABI_VERSION; output/reserved fields must be zero.
+DOOR_NO_SENDERS_WATCH_CREATE returns a CLOEXEC watch FD in the syscall return
+value with no post-install copyout. Creation requires the current owner and
+CAP_DOOR_ADMIN | CAP_EVENT on the source endpoint. Flags=0 query a watch using
+CAP_EVENT, returning state, error, zero epoch and current client-file count.
+Unknown flags or nonzero reserved fields are rejected. The compatibility
+handler preserves signed FD and unsigned record-pointer decoding.
+.It Dv DOOR_SC_ENDPOINT_WATCH
+Create a separate endpoint-death watch FD or query an existing watch.
+Arguments are a signed FD and a pointer to the fixed 16-byte
+.Vt struct door_ioc_endpoint_watch .
+The version must be DOOR_ABI_VERSION; input state and error must be zero.
+DOOR_ENDPOINT_WATCH_CREATE returns an owned CLOEXEC watch FD in the syscall
+return value, borrowing the source endpoint FD, with no post-install copyout.
+Zero flags query a watch FD, copying back ALIVE/0 or DEAD/EBADF.
+Unknown flags are rejected. Both operations require CAP_EVENT.
+The watch FD supports poll and kqueue EVFILT_READ and grants observation only.
+.It Dv DOOR_SC_REPLY_WATCH
+Arm observation of the independent reply's receiver lifetime and return its
+non-consuming terminal/pending state using
+.Vt struct door_ioc_reply_watch .
+Requires CAP_EVENT on the reply FD.
+.It Dv DOOR_SC_REPLY_SEND_DESC
+Publish data and descriptor COPY/MOVE through an independent reply FD, using
+.Vt struct door_ioc_reply_send_desc .
+Successful admission commits MOVE before receiver visibility and syscall return;
+no receiver collection wait is added.
+.It Dv DOOR_SC_FORWARD_RESOURCES
+Delegate the current callback through the additive 56-byte
+.Vt struct door_ioc_forward_resources
+record. Its 40-byte base is the ordinary forward record with flags and reserved
+fields zero. The extension contains a 64-bit resource-array pointer, a 32-bit
+count and a zero reserved field. Each array entry is an 8-byte
+.Vt struct door_forward_resource .
+Resource FDs default to COPY. DOOR_FORWARD_RESOURCE_MOVE consumes its source
+only after successful admission, before receiver visibility; failure preserves
+sources and reply ownership. It combines with DOOR_FORWARD_RESOURCE_OOL.
+Repeated source slots involving MOVE are rejected; distinct dup aliases work.
+OOL-marked entries require native immutable OOL
+files. Capture and endpoint admission precede reply ownership transfer.
 .It Dv DOOR_SC_ASYNC_CANCEL
 Cancel using request and completion capabilities. Cancellation does not stop
 an already running server callback.

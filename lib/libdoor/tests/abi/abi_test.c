@@ -5,6 +5,8 @@
  */
 
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <stdio.h>
 #include <sys/syscall.h>
 #include <sys/door_core.h>
 
@@ -135,12 +137,17 @@ receive_resize(bool descriptor, bool scalar)
 	char receive[64];
 	uint64_t first_id;
 	int fd, attempt, source_fd = -1;
+	long bind_result;
 
 	fd = (int)__syscall((quad_t)SYS_door, DOOR_SC_CREATE,
 	    0, 0, DOOR_CREATE_F_NORMAL, 0, 0);
 	ATF_REQUIRE(fd >= 0);
-	ATF_REQUIRE(__syscall((quad_t)SYS_door, DOOR_SC_BIND,
-	    (long)fd, 0, 0, 0, 0) == 0);
+	errno = 0;
+	bind_result = (long)__syscall((quad_t)SYS_door, (long)DOOR_SC_BIND,
+	    (long)fd, 0L, 0L, 0L, 0L);
+	ATF_REQUIRE_MSG(bind_result == 0,
+	    "BIND pid=%ld fd=%d result=%ld errno=%d (%s), descriptor=%d scalar=%d",
+	    (long)getpid(), fd, bind_result, errno, strerror(errno), descriptor, scalar);
 	memset(&first, 0, sizeof(first));
 	first.fd = fd;
 	first.size = 1;
@@ -256,6 +263,85 @@ ATF_TC_BODY(receive_resize_without_replay, tc)
 	receive_resize(true, true);
 }
 
+/* Exercise the same raw CREATE/BIND path without RPC or namefs. */
+struct bind_probe { int phase, error; unsigned iteration; };
+
+static void
+bind_cycles(struct bind_probe *probe, unsigned count, bool leave_last)
+{
+    for (unsigned i = 0; i < count; i++) {
+        long result;
+        int fd;
+
+        probe->iteration = i;
+        probe->phase = 1;
+        fd = (int)__syscall((quad_t)SYS_door, (long)DOOR_SC_CREATE,
+            0L, 0L, (long)DOOR_CREATE_F_NORMAL, 0L, 0L);
+        if (fd == -1) { probe->error = errno; return; }
+        probe->phase = 2;
+        result = (long)__syscall((quad_t)SYS_door, (long)DOOR_SC_BIND,
+            (long)fd, 0L, 0L, 0L, 0L);
+        if (result == -1) { probe->error = errno; close(fd); return; }
+        if (leave_last && i + 1 == count) {
+            probe->phase = 0;
+            return; /* child _exit: real process/thread cleanup owns the FD/binding */
+        }
+        probe->phase = 3;
+        result = (long)__syscall((quad_t)SYS_door, (long)DOOR_SC_WORKER_EXIT,
+            0L, 0L, 0L, 0L, 0L);
+        if (result == -1) { probe->error = errno; close(fd); return; }
+        probe->phase = 4;
+        if (door_revoke(fd) == -1) { probe->error = errno; close(fd); return; }
+        close(fd);
+    }
+    probe->phase = 0;
+}
+
+static void *
+bind_thread_probe(void *cookie)
+{
+    bind_cycles(cookie, 8, false);
+    return (NULL);
+}
+
+ATF_TC_WITHOUT_HEAD(bind_lifecycle_stress);
+ATF_TC_BODY(bind_lifecycle_stress, tc)
+{
+    struct bind_probe probe = {0};
+    pthread_t thread;
+    int status;
+
+    (void)tc;
+    alarm(60);
+    bind_cycles(&probe, 128, false);
+    ATF_REQUIRE_MSG(probe.phase == 0, "main BIND probe phase=%d iteration=%u errno=%d",
+        probe.phase, probe.iteration, probe.error);
+    for (unsigned i = 0; i < 32; i++) {
+        memset(&probe, 0, sizeof(probe));
+        ATF_REQUIRE(pthread_create(&thread, NULL, bind_thread_probe, &probe) == 0);
+        ATF_REQUIRE(pthread_join(thread, NULL) == 0);
+        ATF_REQUIRE_MSG(probe.phase == 0, "thread %u BIND probe phase=%d iteration=%u errno=%d",
+            i, probe.phase, probe.iteration, probe.error);
+    }
+    for (unsigned i = 0; i < 32; i++) {
+        pid_t child = fork();
+        ATF_REQUIRE(child >= 0);
+        if (child == 0) {
+            memset(&probe, 0, sizeof(probe));
+            bind_cycles(&probe, 4, true);
+            if (probe.phase != 0) {
+                fprintf(stderr, "child BIND probe phase=%d iteration=%u errno=%d\n",
+                    probe.phase, probe.iteration, probe.error);
+                _exit(1);
+            }
+            _exit(0);
+        }
+        ATF_REQUIRE(waitpid(child, &status, 0) == child);
+        ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "child %u BIND probe status=%d", i, status);
+    }
+}
+
 ATF_TC_WITHOUT_HEAD(compat_word_decode);
 ATF_TC_BODY(compat_word_decode, tc)
 {
@@ -268,13 +354,152 @@ ATF_TC_BODY(compat_word_decode, tc)
     ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALL, words, &out), 0);
     ATF_REQUIRE_EQ(out.arg[0], -1);
     ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    for (op = DOOR_SC_SEND_ONCE_CREATE; op <= DOOR_SC_SEND_ONCE_INFO; op++) {
+        ATF_REQUIRE_EQ(door_compat_decode(op, words, &out), 0);
+        ATF_REQUIRE_EQ(out.arg[0], -1);
+        ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    }
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_FORWARD_OOL_CONSUME, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
+    ATF_REQUIRE_EQ(out.arg[1], 0);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_OOL_CONSUMEV, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
+    ATF_REQUIRE_EQ(out.arg[1], 0);
+    _Static_assert(sizeof(struct door_ioc_forward_oolv)==72,"batch forward layout");
+    _Static_assert(offsetof(struct door_ioc_forward_oolv,difov_ranges)==56,"forward vector offset");
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_FORWARD_OOL_CONSUMEV, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
+    ATF_REQUIRE_EQ(out.arg[1], 0);
+    _Static_assert(sizeof(struct door_ioc_return_oolv)==72,"batch RETURN layout");
+    _Static_assert(offsetof(struct door_ioc_return_oolv,dirtv_call_id)==64,"RETURN call ID offset");
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RETURN_OOL_CONSUMEV, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
+    ATF_REQUIRE_EQ(out.arg[1], 0);
+    _Static_assert(sizeof(struct door_ioc_reply_oolv)==64,"batch reply layout");
+    _Static_assert(offsetof(struct door_ioc_reply_oolv,dirov_ranges)==48,"reply vector offset");
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_REPLY_OOL_CONSUMEV, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    _Static_assert(sizeof(struct door_ioc_async_call_oolv)==72,"batch async layout");
+    _Static_assert(offsetof(struct door_ioc_async_call_oolv,diacov_ranges)==56,"async vector offset");
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_ASYNC_CALL_OOL_CONSUMEV, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    _Static_assert(sizeof(struct door_ioc_call_oolv)==104,"batch CALL layout");
+    _Static_assert(offsetof(struct door_ioc_call_oolv,dicov_ranges)==88,"batch vector offset");
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALL_OOL_CONSUMEV, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_SEND_ONCE_OOL_CONSUMEV, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_SHM_NEXT, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALLBACK_BACKUP_CREATE, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALLBACK_BACKUP_CLAIM, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALLBACK_OFFER, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALLBACK_CLAIM, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALLBACK_CONTROL, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RECEIVE_BACKUP_CREATE, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RECEIVE_BACKUP_CLAIM, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RECEIVE_BACKUP_QUERY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_FORWARD_CAP_ARRAY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
+    ATF_REQUIRE_EQ(out.arg[1], 0);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RETURN_CAP_ARRAY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
+    ATF_REQUIRE_EQ(out.arg[1], 0);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RETURN_OOL_CONSUME, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
+    ATF_REQUIRE_EQ(out.arg[1], 0);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CAP_ARRAY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_REPLY_CAP_ARRAY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_ASYNC_CALL_CAP_ARRAY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALL_CAP_ARRAY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_SEND_ONCE_CAP_ARRAY, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_SEND_POSSIBLE, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_SEND_ONCE_WATCH, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_REPLY_OOL_CONSUME, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_ASYNC_CALL_OOL_CONSUME, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CALL_OOL_CONSUME, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_SEND_ONCE_OOL_CONSUME, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RECEIVE_SET_CREATE, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], UINT32_MAX);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RECEIVE_SET_CTL, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RECEIVE_SET_WAIT, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_RECEIVE_SET, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], UINT32_MAX);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_REPLY_EXPORT, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], UINT32_MAX);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_REPLY_SEND, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_NO_SENDERS_SYNC, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CLIENT_EXPORT, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_NO_SENDERS_WATCH, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_ENDPOINT_WATCH, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_REPLY_WATCH, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_REPLY_SEND_DESC, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], -1);
+    ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_FORWARD_RESOURCES, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], UINT32_MAX);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_FORWARD, words, &out), 0);
+    ATF_REQUIRE_EQ(out.arg[0], UINT32_MAX);
     ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_CREATE, words, &out), 0);
     ATF_REQUIRE_EQ(out.arg[0], UINT32_MAX);
     ATF_REQUIRE_EQ(out.arg[1], INT64_C(0xf1234567));
     ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_ASYNC_CANCEL, words, &out), 0);
     ATF_REQUIRE_EQ(out.arg[1], (int32_t)words[1]);
     ATF_REQUIRE_EQ(out.arg[2], UINT32_C(0x87654321));
-    for (op = DOOR_SC_CALL; op <= DOOR_SC_SHM_PAIR_WAKE; op++) {
+    for (op = DOOR_SC_CALL; op <= DOOR_SC_NO_SENDERS_SYNC; op++) {
         error = door_compat_decode(op, words, &out);
         if (op == DOOR_SC_FAST_CALL || op == DOOR_SC_FAST_RETURN ||
             op == DOOR_SC_EMPTY_CALL || op == DOOR_SC_EMPTY_RETURN ||
@@ -301,5 +526,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, public_layout);
 	ATF_TP_ADD_TC(tp, compat_word_decode);
 	ATF_TP_ADD_TC(tp, receive_resize_without_replay);
+	ATF_TP_ADD_TC(tp, bind_lifecycle_stress);
 	return (atf_no_error());
 }

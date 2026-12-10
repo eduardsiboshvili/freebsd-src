@@ -648,9 +648,6 @@ thread_reap_domain(struct thread_domain_data *tdd)
 
 	while (itd != NULL) {
 		ntd = itd->td_zombie;
-#ifdef DOORFS
-		door_thread_exit(itd);
-#endif
 		EVENTHANDLER_DIRECT_INVOKE(thread_dtor, itd);
 
 		tidbatch_add(&tidbatch, itd);
@@ -841,9 +838,6 @@ thread_free(struct thread *td)
 {
 	lwpid_t tid;
 
-#ifdef DOORFS
-	door_thread_exit(td);
-#endif
 	EVENTHANDLER_DIRECT_INVOKE(thread_dtor, td);
 	tid = td->td_tid;
 	thread_free_batched(td);

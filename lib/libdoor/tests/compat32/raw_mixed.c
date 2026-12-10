@@ -301,9 +301,13 @@ server(int sock)
 }
 
 static void
-async_case(int fd, int sock, int cancel)
+async_case(int fd, int sock, int mode)
 {
     struct door_ioc_async_call call;
+    struct door_ioc_async_call_desc extended;
+    struct door_ioc_async_recv_desc receive;
+    struct door_kdesc descriptor;
+    int cancel = mode == 1, original = -1;
     struct door_ioc_async_cancel stop;
     struct door_ioc_return_shm ret;
     struct door_async_completion header;
@@ -318,7 +322,20 @@ async_case(int fd, int sock, int cancel)
     call.diac_request_ptr = (uintptr_t)&request;
     call.diac_request_size = 1;
     call.diac_completion_fd = completion;
-    REQUIRE(sc(DOOR_SC_ASYNC_CALL, fd, (long)(uintptr_t)&call, 0) == 0);
+    if (mode == 2) {
+        original = open("/dev/null", O_RDONLY);
+        REQUIRE(original >= 0);
+        descriptor.dd_fd = original;
+        descriptor.dd_flags = DOOR_DESC_F_MOVE;
+        call.diac_flags = DOOR_ASYNC_F_REPLY_DESC;
+        memset(&extended, 0, sizeof(extended));
+        extended.diacd_call = call;
+        extended.diacd_desc_ptr = (uintptr_t)&descriptor;
+        extended.diacd_count = 1;
+        REQUIRE(sc(DOOR_SC_ASYNC_CALL_DESC, fd, (long)(uintptr_t)&extended, 0) == 0);
+        REQUIRE(fcntl(original, F_GETFD) == -1 && errno == EBADF);
+    } else
+        REQUIRE(sc(DOOR_SC_ASYNC_CALL, fd, (long)(uintptr_t)&call, 0) == 0);
     if (cancel) {
         read_all(sock, &ack, 1);
         REQUIRE(ack == 'H'); /* callback is held until explicit R */
@@ -348,6 +365,18 @@ async_case(int fd, int sock, int cancel)
         write_all(sock, "R", 1);
     } else
         REQUIRE(memcmp(buffer + sizeof(header), "ok", 2) == 0);
+    if (mode == 2) {
+        REQUIRE((header.dac_flags & DOOR_ASYNC_C_REPLY_DESC) != 0);
+        memset(&receive, 0, sizeof(receive));
+        receive.diard_version = DOOR_ABI_VERSION;
+        receive.diard_call_id = HIGH_ID;
+        receive.diard_completion_fd = completion;
+        receive.diard_desc_ptr = (uintptr_t)&descriptor;
+        receive.diard_capacity = 1;
+        REQUIRE(sc(DOOR_SC_ASYNC_RECV_DESC, fd, (long)(uintptr_t)&receive, 0) == 1);
+        REQUIRE(fcntl(descriptor.dd_fd, F_GETFD) >= 0);
+        REQUIRE(close(descriptor.dd_fd) == 0);
+    }
     REQUIRE(sc(DOOR_SC_WORKER_EXIT, 0, 0, 0) == 0);
     REQUIRE(sc(DOOR_SC_REVOKE, completion, 0, 0) == 0);
     REQUIRE(close(completion) == 0);
@@ -486,6 +515,7 @@ client(const char *server_path)
     view_case(doors[0], sockets[0]);
     async_case(doors[0], sockets[0], 0);
     async_case(doors[0], sockets[0], 1);
+    async_case(doors[0], sockets[0], 2);
     write_all(sockets[0], "Q", 1);
     REQUIRE(close(doors[0]) == 0 && close(doors[1]) == 0);
     REQUIRE(close(sockets[0]) == 0);

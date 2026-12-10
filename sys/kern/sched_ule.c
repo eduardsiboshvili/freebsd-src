@@ -2423,7 +2423,9 @@ sched_switch(struct thread *td, int flags)
 	    (token->sst_flags & SCHED_SHUTTLE_TOKEN_RESERVED) != 0 &&
 	    token->sst_cur == td && token->sst_sched_data == tdq &&
 	    token->sst_cpu == cpuid && token->sst_peer != NULL &&
-	    (TD_IS_SLEEPING(td) || TD_IS_SHUTTLE_WAIT(td)) &&
+	    (TD_IS_SLEEPING(td) || TD_IS_SHUTTLE_WAIT(td) ||
+	    (TD_IS_RUNNING(td) && (flags & SW_TYPE_MASK) == SWT_SHUTTLE &&
+	    (token->sst_flags & SCHED_SHUTTLE_TOKEN_WAKE_RESERVED) != 0)) &&
 	    ((flags & SW_TYPE_MASK) == SWT_SHUTTLE ||
 	    (token->sst_flags & SCHED_SHUTTLE_TOKEN_WAKE_RESERVED) != 0);
 #endif
@@ -2462,6 +2464,16 @@ sched_switch(struct thread *td, int flags)
 		if (THREAD_CAN_MIGRATE(td) && (!THREAD_CAN_SCHED(td, ts->ts_cpu)
 		    || pickcpu))
 			ts->ts_cpu = sched_pickcpu(td, 0);
+#endif
+#ifdef DOORFS
+		/* A runnable reply producer may be moving CPUs. Restore its
+		 * exact wake reservation under the old TDQ before migration. */
+		if (ts->ts_cpu != cpuid &&
+		    (token->sst_flags & SCHED_SHUTTLE_TOKEN_RESERVED) != 0 &&
+		    token->sst_cur == td) {
+			sched_ule_shuttle_restore_locked(tdq, token);
+			shuttle_reserved = false;
+		}
 #endif
 		if (ts->ts_cpu == cpuid)
 			tdq_runq_add(tdq, td, srqflag);
@@ -3648,6 +3660,33 @@ sched_ule_shuttle_sleep(struct thread *td, struct thread *peer,
  * No sleepqueue lookup is needed. thread_lock stabilizes target state;
  * successful wakeup consumes that lock.
  */
+/* Transfer only an existing, unconsumed wait continuation. The caller's
+ * reply-object interlock stabilizes td and the expected channel/owner.
+ * No thread is awakened and no CPU successor is reserved by this operation. */
+static enum sched_shuttle_result
+sched_ule_shuttle_retarget(struct thread *td, struct thread *oldpeer,
+    struct thread *newpeer, const void *wchan)
+{
+	struct sched_shuttle *ss;
+
+	if (td == NULL || td == newpeer || wchan == NULL)
+		return (SCHED_SHUTTLE_ABORTED);
+	thread_lock(td);
+	ss = sched_ule_shuttle_state(td);
+	if ((ss->ss_state != SCHED_SHUTTLE_PREPARED &&
+	    ss->ss_state != SCHED_SHUTTLE_COMMITTED &&
+	    ss->ss_state != SCHED_SHUTTLE_SLEEPING) ||
+	    ss->ss_pending != 0 || ss->ss_wchan != wchan ||
+	    ss->ss_peer != oldpeer ||
+	    (ss->ss_flags & SCHED_SHUTTLE_F_IDLE_WAIT) != 0) {
+		thread_unlock(td);
+		return (SCHED_SHUTTLE_FALLBACK);
+	}
+	ss->ss_peer = newpeer;
+	thread_unlock(td);
+	return (SCHED_SHUTTLE_OK);
+}
+
 static enum sched_shuttle_result
 sched_ule_shuttle_resume_to(struct thread *td, struct thread *owner, int flags)
 {

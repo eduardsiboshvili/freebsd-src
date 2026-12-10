@@ -202,6 +202,8 @@ struct fadvise_info {
 struct file {
 	volatile u_int	f_flag;		/* see fcntl.h */
 	volatile u_int 	f_count;	/* reference count */
+	volatile u_int f_gc_native_refs; /* Door container file references */
+	volatile u_int f_gc_scm_refs; /* UNIX SCM_RIGHTS file references */
 	void		*f_data;	/* file descriptor specific data */
 	const struct fileops *f_ops;	/* File operations */
 	struct vnode 	*f_vnode;	/* NULL or applicable vnode */

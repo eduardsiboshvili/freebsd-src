@@ -7,10 +7,15 @@
 #include "opt_doorfs.h"
 
 #include <sys/param.h>
+#include <sys/poll.h>
 #include <machine/atomic.h>
 #include <sys/systm.h>
 #include <sys/jail.h>
 #include <sys/file.h>
+#include <sys/capsicum.h>
+#include <sys/stat.h>
+#include <sys/event.h>
+#include <sys/user.h>
 #include <sys/uio.h>
 #include <sys/filedesc.h>
 #include <sys/fcntl.h>
@@ -158,16 +163,15 @@ SYSCTL_UINT(_kern_doorfs, OID_AUTO, call_outstanding, CTLFLAG_RD,
     __DEVOLATILE(u_int *, &door_call_live), 0, "Live door_call objects");
 SYSCTL_UINT(_kern_doorfs, OID_AUTO, client_spins, CTLFLAG_RWTUN,
     &door_client_spins, 0, "Remote synchronous reply spin iterations");
-
 #define DOOR_CALL_INLINE_256_CAP 256
 #define DOOR_CALL_INLINE_1K_CAP 1024
 #define DOOR_CALL_INLINE_4K_CAP 4096
 #define DOOR_CALL_INLINE_8K_CAP (8 * 1024)
 /* Bound undelivered ONEWAY snapshots even for raw syscall callers. */
-#define DOOR_ONEWAY_PENDING_MAX 4096U
+/* Shared admission limits are declared in door_impl.h. */
 #define DOOR_ASYNC_REQUEST_MAX (1024U * 1024U)
 #define DOOR_ASYNC_REPLY_MAX (64U * 1024U)
-#define DOOR_ASYNC_OUTSTANDING_MAX 256U
+
 
 static __inline void
 door_call_allocated(struct door_call *call)
@@ -368,7 +372,9 @@ door_call_alloc_inline(
 /*
  * Queue membership and ID membership change under the same d_lock. The index
  * owns no reference: its lifetime is exactly the union of d_pending, d_active
- * and d_async_replies. Queue-to-queue transitions may unlink/relink while the
+ * and d_async_replies, plus provisional async-consume admission protected by
+ * the submitter local reference and a reserved request slot. Provisional IDs
+ * are removed before publication or abort. Queue-to-queue transitions may unlink/relink while the
  * mutex remains held. Generated IDs retain their existing collision semantics;
  * caller-supplied IDs reject any matching entry in the bucket.
  */
@@ -406,7 +412,378 @@ door_call_id_remove_locked(struct door *door, struct door_call *call)
 	call->dc_id_owner = NULL;
 }
 
+/* Private reply capability. Only one terminal publisher may claim it.
+ * Async roots retain their original completion/ID anchor, not relay history. */
+struct door_forward_reply {
+	struct mtx dr_lock;
+	struct cv dr_cv;
+	u_int dr_refs;
+    struct selinfo dr_sel;
+    struct knlist dr_knlist;
+    struct door *dr_watch_target; /* held; release-published once under dr_lock */
+    LIST_ENTRY(door_forward_reply) dr_watch_link;
+    bool dr_watch_linked; /* protected by target d_lock */
+    bool dr_receiver_lost; /* protected by dr_lock */
+	bool dr_done;
+	bool dr_publishing; /* committed FD send, source close precedes visibility */
+	bool dr_ool_busy; /* exclusive consume preparation; cancellation may win */
+	bool dr_accept_desc;
+	u_int dr_desc_max;
+	struct door_fd_bundle dr_fds;
+	/* Immutable source pin; origin ownership is consumed under dr_lock. */
+	struct door *dr_async_source;
+    /* Immutable graph anchors, set before a reply FD can be exported. */
+    struct door *dr_resource_source, *dr_resource_target;
+	struct door_call *dr_async_origin;
+	/* Protected by dr_lock. The client clears these before leaving CALL. */
+	struct thread *dr_client;
+	struct thread *dr_peer;
+	const void *dr_wchan;
+	struct cv *dr_legacy_cv;
+	int dr_error;
+	uint8_t *dr_data;
+	size_t dr_size;
+	size_t dr_min;
+	size_t dr_max;
+};
+
+static struct door_forward_reply *
+door_forward_reply_alloc(void)
+{
+	struct door_forward_reply *reply;
+
+	reply = malloc(sizeof(*reply), M_DOORFS, M_WAITOK | M_ZERO);
+	mtx_init(&reply->dr_lock, "door reply", NULL, MTX_DEF);
+	cv_init(&reply->dr_cv, "door reply");
+	knlist_init_mtx(&reply->dr_knlist, &reply->dr_lock);
+	refcount_init(&reply->dr_refs, 1);
+	return (reply);
+}
+
+static void
+door_forward_reply_drop(struct door_forward_reply *reply)
+{
+	if (!refcount_release(&reply->dr_refs))
+		return;
+	if (reply->dr_data != NULL)
+		free(reply->dr_data, M_DOORFS);
+	door_fd_bundle_drop(&reply->dr_fds, curthread);
+	KASSERT(reply->dr_async_origin == NULL,
+	    ("destroying uncompleted async forward root"));
+	if (reply->dr_async_source != NULL)
+		door_drop(reply->dr_async_source);
+    if (reply->dr_resource_source != NULL)
+        door_drop(reply->dr_resource_source);
+    if (reply->dr_resource_target != NULL)
+        door_drop(reply->dr_resource_target);
+    KASSERT(!reply->dr_watch_linked, ("destroying registered reply watcher"));
+    if (reply->dr_watch_target != NULL)
+        door_drop(reply->dr_watch_target);
+    seldrain(&reply->dr_sel);
+    knlist_destroy(&reply->dr_knlist);
+	cv_destroy(&reply->dr_cv);
+	mtx_destroy(&reply->dr_lock);
+	free(reply, M_DOORFS);
+}
+
+
+/* Source and call are pinned by the caller. The two anchors never change,
+ * including after async origin ownership is consumed or a relay exits. */
+static void
+door_reply_resource_bind_locked(struct door_forward_reply *reply,
+    struct door *source, struct door_call *call)
+{
+    mtx_assert(&reply->dr_lock, MA_OWNED);
+    if (reply->dr_resource_source != NULL)
+        return;
+    door_hold(source);
+    reply->dr_resource_source = source;
+    if (call->dc_async && call->dc_async_target != NULL) {
+        door_hold(call->dc_async_target);
+        reply->dr_resource_target = call->dc_async_target;
+    }
+}
+
+/* No endpoint locks are acquired. The bundle owns every successful group,
+ * including a partial multi-holder prepare that its caller must roll back. */
+static int
+door_reply_resource_guard_locked(struct door_forward_reply *reply,
+    struct door_fd_bundle *fds, struct door_cap_array_txn *txn)
+{
+    struct door *holders[2] = {
+        reply->dr_resource_source, reply->dr_resource_target
+    };
+    int error = 0;
+
+    mtx_assert(&reply->dr_lock, MA_OWNED);
+    for (uint32_t i = 0; i < nitems(holders) && error == 0; i++) {
+        if (holders[i] == NULL)
+            continue;
+        if (txn != NULL)
+            error = door_cap_array_guard_prepare(txn, holders[i],
+                &fds->df_receive_guard);
+        else
+            error = door_receive_guard_prepare(holders[i], fds->df_files,
+                fds->df_count, &fds->df_receive_guard);
+    }
+    if (error == 0)
+        error = door_gc_reply_prepare(reply->dr_resource_target != NULL ?
+            reply->dr_resource_target : reply->dr_resource_source, fds);
+    return (error);
+}
+
+static int
+door_bound_resource_guard_locked(struct door *source, struct door_call *call,
+    struct door_fd_bundle *fds)
+{
+    int error;
+
+    mtx_assert(&source->d_lock, MA_OWNED);
+    if (call->dc_forward_reply != NULL) {
+        mtx_lock(&call->dc_forward_reply->dr_lock);
+        error = door_reply_resource_guard_locked(call->dc_forward_reply,
+            fds, NULL);
+        mtx_unlock(&call->dc_forward_reply->dr_lock);
+        return (error);
+    }
+    error = door_receive_guard_prepare(source, fds->df_files, fds->df_count,
+        &fds->df_receive_guard);
+    if (error == 0 && call->dc_async && call->dc_async_target != NULL)
+        error = door_receive_guard_prepare(call->dc_async_target, fds->df_files,
+            fds->df_count, &fds->df_receive_guard);
+    if (error == 0)
+        error = door_gc_reply_prepare(call->dc_async && call->dc_async_target != NULL ?
+            call->dc_async_target : source, fds);
+    return (error);
+}
+
+static void door_reply_receiver_lost(struct door_forward_reply *, int);
+
+/* No source lock is held. Registration and unlink both order target -> reply.
+ * List ownership pins the reply until completion or target revoke unlinks it. */
+static void
+door_reply_watch_finish(struct door_forward_reply *reply)
+{
+    struct door *target;
+    bool drop;
+    /* Unwatched replies pay no additional mutex acquisition. A terminal
+     * winner prevents any later registration from publishing a target. */
+    target = (struct door *)atomic_load_acq_ptr(
+        (volatile uintptr_t *)&reply->dr_watch_target);
+    if (target == NULL)
+        return;
+    drop = false;
+    mtx_lock(&target->d_lock);
+    mtx_lock(&reply->dr_lock);
+    if (reply->dr_done && reply->dr_watch_linked) {
+        LIST_REMOVE(reply, dr_watch_link);
+        reply->dr_watch_linked = false;
+        drop = true;
+    }
+    mtx_unlock(&reply->dr_lock);
+    mtx_unlock(&target->d_lock);
+    if (drop)
+        door_forward_reply_drop(reply);
+}
+
+static void
+door_reply_watch_register(struct door_forward_reply *reply)
+{
+    struct door *target;
+    bool lost;
+    mtx_lock(&reply->dr_lock);
+    target = reply->dr_watch_target;
+    if (!reply->dr_done && target == NULL && reply->dr_async_origin != NULL) {
+        target = reply->dr_async_origin->dc_async_target;
+        door_hold(target);
+        atomic_store_rel_ptr((volatile uintptr_t *)&reply->dr_watch_target,
+            (uintptr_t)target);
+    }
+    mtx_unlock(&reply->dr_lock);
+    if (target == NULL)
+        return;
+    mtx_lock(&target->d_lock);
+    mtx_lock(&reply->dr_lock);
+    lost = target->d_revoked || target->d_orphaning;
+    if (!lost && !reply->dr_done && !reply->dr_watch_linked) {
+        refcount_acquire(&reply->dr_refs);
+        LIST_INSERT_HEAD(&target->d_reply_watches, reply, dr_watch_link);
+        reply->dr_watch_linked = true;
+    }
+    mtx_unlock(&reply->dr_lock);
+    mtx_unlock(&target->d_lock);
+    if (lost)
+        door_reply_receiver_lost(reply, ECONNRESET);
+}
+
+void
+door_reply_watch_revoke(struct door *target)
+{
+    struct door_forward_reply *reply;
+    for (;;) {
+        mtx_lock(&target->d_lock);
+        reply = LIST_FIRST(&target->d_reply_watches);
+        if (reply != NULL) {
+            LIST_REMOVE(reply, dr_watch_link);
+            reply->dr_watch_linked = false;
+        }
+        mtx_unlock(&target->d_lock);
+        if (reply == NULL)
+            break;
+        door_reply_receiver_lost(reply, ECONNRESET);
+        door_forward_reply_drop(reply); /* former list ownership */
+    }
+}
+
+static void
+door_reply_notify_locked(struct door_forward_reply *reply)
+{
+    mtx_assert(&reply->dr_lock, MA_OWNED);
+    if (reply->dr_done && !reply->dr_publishing) {
+        selwakeup(&reply->dr_sel);
+        KNOTE_LOCKED(&reply->dr_knlist, 0);
+    }
+}
+
+static int door_shuttle_wait_mtx_locked(struct mtx *, struct thread *,
+    struct thread *, const void *, int, struct door_server_binding *, bool *);
+
+/* dr_lock pins the registered client until it clears this registration.
+ * A direct reservation is permitted only when the caller immediately switches
+ * after dropping dr_lock. Lifecycle/cancel callers always use async wake. */
+static bool
+door_forward_reply_wake_locked(struct door_forward_reply *reply, bool direct)
+{
+	enum sched_shuttle_result result;
+	bool reserved;
+
+	mtx_assert(&reply->dr_lock, MA_OWNED);
+    door_reply_notify_locked(reply);
+	reserved = false;
+	if (reply->dr_client != NULL) {
+		result = SCHED_SHUTTLE_FALLBACK;
+		if (direct && reply->dr_peer == curthread)
+			result = sched_shuttle_resume_to(reply->dr_client,
+			    curthread, DOOR_SHUTTLE_F_REPLY);
+		reserved = result == SCHED_SHUTTLE_OK;
+		if (result != SCHED_SHUTTLE_OK && result != SCHED_SHUTTLE_RETRY)
+			(void)sched_shuttle_resume(reply->dr_client,
+			    DOOR_SHUTTLE_F_REPLY | DOOR_SHUTTLE_F_ASYNC_WAKE);
+		/* If the initial wait used CV fallback it was already enqueued
+		 * before forward obtained its endpoint mutex. No later initial
+		 * CV wait can start: it rechecks dc_forward_detached first. */
+		if (reply->dr_legacy_cv != NULL)
+			cv_broadcast(reply->dr_legacy_cv);
+	}
+	cv_broadcast(&reply->dr_cv);
+	return (reserved);
+}
+
+static void
+door_forward_reply_retarget_locked(struct door_forward_reply *reply,
+    struct thread *peer)
+{
+	mtx_assert(&reply->dr_lock, MA_OWNED);
+	if (reply->dr_client != NULL && !reply->dr_done)
+		(void)sched_shuttle_retarget(reply->dr_client, reply->dr_peer,
+		    peer, reply->dr_wchan);
+	reply->dr_peer = peer;
+}
+
+/* Caller may hold its original endpoint lock; completion never takes it. */
+static int
+door_forward_reply_cancel(struct door_forward_reply *reply, int error)
+{
+	int result;
+
+	mtx_lock(&reply->dr_lock);
+	result = EALREADY;
+	if (!reply->dr_done) {
+		reply->dr_done = true;
+		reply->dr_receiver_lost = true;
+		reply->dr_error = error;
+		(void)door_forward_reply_wake_locked(reply, false);
+		result = 0;
+	}
+	mtx_unlock(&reply->dr_lock);
+	return (result);
+}
+
+/* Enter/leave with the original endpoint mutex held. Backend publication
+ * uses only dr_lock; this original endpoint is merely the CALL/ID anchor. */
+static void
+door_forward_reply_wait_locked(struct door *door, struct door_call *call,
+    bool interruptible)
+{
+	struct door_forward_reply *reply;
+	uint8_t *data;
+	struct door_fd_bundle fds;
+	size_t size;
+	int error, flags;
+	bool used;
+
+	mtx_assert(&door->d_lock, MA_OWNED);
+	reply = call->dc_forward_reply;
+	mtx_unlock(&door->d_lock);
+	mtx_lock(&reply->dr_lock);
+	flags = DOOR_SHUTTLE_F_REPLY;
+	if (interruptible)
+		flags |= DOOR_SHUTTLE_F_INTERRUPTIBLE;
+	while (!reply->dr_done || reply->dr_publishing) {
+		if (reply->dr_publishing) {
+			cv_wait(&reply->dr_cv, &reply->dr_lock);
+			continue;
+		}
+		reply->dr_wchan = &reply->dr_cv;
+		error = door_shuttle_wait_mtx_locked(&reply->dr_lock,
+		    curthread, reply->dr_peer, reply->dr_wchan, flags, NULL, &used);
+		if (!used && error == EOPNOTSUPP) {
+			if (interruptible)
+				error = cv_wait_sig(&reply->dr_cv, &reply->dr_lock);
+			else {
+				cv_wait(&reply->dr_cv, &reply->dr_lock);
+				error = 0;
+			}
+		}
+		if (error != 0 && !reply->dr_done) {
+			reply->dr_done = true;
+			reply->dr_error = EINTR;
+			reply->dr_receiver_lost = true;
+			door_reply_notify_locked(reply);
+		}
+	}
+	/* Publication and owner transfer can no longer dereference this thread
+	 * or the original CALL's CV after this interlocked unregister. */
+	reply->dr_client = NULL;
+	reply->dr_peer = NULL;
+	reply->dr_wchan = NULL;
+	reply->dr_legacy_cv = NULL;
+	error = reply->dr_error;
+	fds = reply->dr_fds;
+	bzero(&reply->dr_fds, sizeof(reply->dr_fds));
+	data = reply->dr_data;
+	size = reply->dr_size;
+	reply->dr_data = NULL;
+	reply->dr_size = 0;
+	mtx_unlock(&reply->dr_lock);
+	mtx_lock(&door->d_lock);
+
+	TAILQ_REMOVE(&door->d_active, call, dc_link);
+	door_call_id_remove_locked(door, call);
+	door->d_active_count--;
+	call->dc_state = DOOR_CALL_DONE;
+	call->dc_error = error;
+	call->dc_reply_fds = fds;
+	call->dc_reply_admitted = fds.df_count != 0;
+	call->dc_reply.dx_buffer = data;
+	call->dc_reply.dx_size = size;
+	call->dc_reply.dx_mode = data == NULL ? DOOR_XFER_NONE : DOOR_XFER_BUFFER;
+	call->dc_reply.dx_buffer_owned = data != NULL;
+}
+
 static void door_call_drop(struct door_call *);
+static void door_forward_finish(struct door_call *);
+static bool door_forward_publish(struct door_call *, bool);
 
 static void
 door_async_notification_drop(struct door_call *event)
@@ -421,6 +798,13 @@ door_async_notification_drop(struct door_call *event)
 	source = origin->dc_async_source;
 	/* Destruction runs without either endpoint's lock. */
 	mtx_lock(&source->d_lock);
+    if (origin->dc_reply_admitted) {
+        origin->dc_reply_notification_gone = true;
+        if (!origin->dc_async_receiving && origin->dc_id_owner == source) {
+            TAILQ_REMOVE(&source->d_async_replies, origin, dc_async_reply_link);
+            door_call_id_remove_locked(source, origin);
+        }
+    }
 	if (!origin->dc_reply_install_done && !origin->dc_async_receiving) {
 		origin->dc_reply_install_error = ECANCELED;
 		origin->dc_reply_install_done = true;
@@ -466,6 +850,8 @@ door_call_drop(struct door_call *call)
 	KASSERT(!call->dc_async_reserved,
 	    ("destroying async call with reserved completion slot"));
 	door_async_notification_drop(call);
+	if (call->dc_forward_reply != NULL)
+		door_forward_reply_drop(call->dc_forward_reply);
 	if (call->dc_async_source != NULL)
 		door_drop(call->dc_async_source);
 	if (call->dc_async_target != NULL)
@@ -544,14 +930,14 @@ door_call_shuttle_disarm_locked(struct door_call *call, struct thread *td)
  * returns neutrally without arming; the caller rechecks state and ASTs.
  */
 static int
-door_shuttle_wait_locked(struct door *door, struct thread *td,
+door_shuttle_wait_mtx_locked(struct mtx *lock, struct thread *td,
     struct thread *peer, const void *wchan, int flags,
     struct door_server_binding *dispatch_ds, bool *usedp)
 {
 	enum sched_shuttle_result sr;
 	int error;
 
-	mtx_assert(&door->d_lock, MA_OWNED);
+	mtx_assert(lock, MA_OWNED);
 	*usedp = false;
 #ifdef DOORFS_TEST
 	if (door_test_cv_requested())
@@ -580,7 +966,7 @@ door_shuttle_wait_locked(struct door *door, struct thread *td,
 	if (dispatch_ds != NULL)
 		door_server_wake_locked(dispatch_ds);
 
-	mtx_unlock(&door->d_lock);
+	mtx_unlock(lock);
 #ifdef DOORFS_TEST
 	if ((flags & DOOR_SHUTTLE_F_IDLE_WAIT) == 0)
 		door_test_gate(DOOR_TEST_PREPARK);
@@ -618,8 +1004,17 @@ door_shuttle_wait_locked(struct door *door, struct thread *td,
 	td->td_flags &= ~TDF_SINTR;
 	thread_unlock(td);
 
-	mtx_lock(&door->d_lock);
+	mtx_lock(lock);
 	return (error);
+}
+
+static int
+door_shuttle_wait_locked(struct door *door, struct thread *td,
+    struct thread *peer, const void *wchan, int flags,
+    struct door_server_binding *dispatch_ds, bool *usedp)
+{
+	return (door_shuttle_wait_mtx_locked(&door->d_lock, td, peer, wchan,
+	    flags, dispatch_ds, usedp));
 }
 
 static int
@@ -679,6 +1074,9 @@ door_call_wait_client_locked(struct door *door, struct door_call *call,
 		if (atomic_load_acq_int(&call->dc_client_ready) != 0)
 			return (0);
 	}
+
+	if (call->dc_forward_detached)
+		return (0);
 
 	/*
 	 * Arm client wakeup independently of whether a concrete server is
@@ -891,14 +1289,19 @@ door_idle_server_find_locked(struct door *door)
 
 	mtx_assert(&door->d_lock, MA_OWNED);
 
+    if (door->d_callback_paused) {
+        return (NULL);
+    }
 	ds = door->d_idle_server_hint;
-	if (__predict_true(ds != NULL && ds->ds_waiting && ds->ds_call == NULL))
+	if (__predict_true(ds != NULL && ds->ds_waiting && ds->ds_call == NULL &&
+        ds->ds_receive_epoch == door->d_receive_epoch))
 		return (ds);
 
 	door->d_idle_server_hint = NULL;
 	LIST_FOREACH(ds, &door->d_servers, ds_link)
 	{
-		if (ds->ds_waiting && ds->ds_call == NULL) {
+		if (ds->ds_waiting && ds->ds_call == NULL &&
+        ds->ds_receive_epoch == door->d_receive_epoch) {
 			door->d_idle_server_hint = ds;
 			return (ds);
 		}
@@ -926,11 +1329,34 @@ door_server_set_waiting_locked(
 	}
 }
 
+bool
+door_callback_transfer_idle_locked(struct door *door)
+{
+    struct door_server_binding *ds;
+    mtx_assert(&door->d_lock, MA_OWNED);
+    LIST_FOREACH(ds, &door->d_servers, ds_link)
+        if (ds->ds_call != NULL)
+            return (false);
+    return (door_shm_transfer_idle_locked(door));
+}
+
+void
+door_callback_notify_locked(struct door *door)
+{
+    struct door_server_binding *ds;
+    mtx_assert(&door->d_lock, MA_OWNED);
+    door_shm_receive_notify_locked(door);
+    door->d_idle_server_hint = NULL;
+    LIST_FOREACH(ds, &door->d_servers, ds_link)
+        door_server_wake_async_locked(ds);
+}
+
 /* d_lock must be held; call must not be linked on either call queue. */
 static void
 door_call_activate_locked(
     struct door *door, struct door_call *call, struct door_server_binding *ds)
 {
+	door_gc_bundle_publish(call->dc_request_fds.df_gc);
 	KASSERT(ds->ds_call == NULL, ("dispatching to busy server"));
 	KASSERT(call->dc_state == DOOR_CALL_PENDING,
 	    ("dispatching call in state %d", call->dc_state));
@@ -945,6 +1371,11 @@ door_call_activate_locked(
 	door->d_active_count++;
 	ds->ds_call = call;
 	call->dc_server_td = ds->ds_td;
+	if (call->dc_async && call->dc_forward_reply != NULL) {
+		mtx_lock(&call->dc_forward_reply->dr_lock);
+		door_forward_reply_retarget_locked(call->dc_forward_reply, ds->ds_td);
+		mtx_unlock(&call->dc_forward_reply->dr_lock);
+	}
 
 	/*
 	 * A pending ONEWAY call owns one asynchronous queue reference after the
@@ -965,8 +1396,11 @@ static struct door_server_binding *
 door_call_dispatch_locked(struct door *door, struct door_call *call)
 {
 	struct door_server_binding *ds;
+	door_gc_bundle_publish(call->dc_request_fds.df_gc);
 
-	ds = door->d_completion_manual ? NULL : door_idle_server_find_locked(door);
+	ds = (door->d_completion_manual || door->d_receive_manual ||
+        door->d_callback_paused) ? NULL :
+	    door_idle_server_find_locked(door);
 	if (ds != NULL) {
 		door_call_activate_locked(door, call, ds);
 		return (ds);
@@ -977,6 +1411,7 @@ door_call_dispatch_locked(struct door *door, struct door_call *call)
 	door->d_pending_count++;
 	if (door->d_completion_manual)
 		KNOTE_LOCKED(&door->d_completion_knlist, 0);
+	door_receiver_notify_locked(door);
 	return (NULL);
 }
 
@@ -996,7 +1431,6 @@ door_oneway_drop(struct door_call *call)
 	door_call_drop(call);
 }
 
-
 /*
  * One complete notification per read. A successful read retains the event
  * until the next read or revoke: its descriptor transaction must remain alive
@@ -1012,6 +1446,7 @@ door_completion_read(struct door *door, struct uio *uio, struct thread *td)
 	/* The read's file reference pins door. Owner removal also holds d_lock. */
 	mtx_lock(&door->d_lock);
 	if (!door->d_completion_manual) {
+		door_send_possible_notify_locked(door);
 		mtx_unlock(&door->d_lock);
 		return (EOPNOTSUPP);
 	}
@@ -1019,10 +1454,12 @@ door_completion_read(struct door *door, struct uio *uio, struct thread *td)
 	    door->d_revoked || door->d_orphaning) {
 		error = !door->d_owner_linked || door->d_owner != td->td_proc ?
 		    EPERM : EBADF;
+		door_send_possible_notify_locked(door);
 		mtx_unlock(&door->d_lock);
 		return (error);
 	}
 	if (door->d_completion_reading) {
+		door_send_possible_notify_locked(door);
 		mtx_unlock(&door->d_lock);
 		return (EBUSY);
 	}
@@ -1031,6 +1468,7 @@ door_completion_read(struct door *door, struct uio *uio, struct thread *td)
 	previous = door->d_completion_held;
 	door->d_completion_held = NULL;
 	if (previous != NULL) {
+		door_send_possible_notify_locked(door);
 		mtx_unlock(&door->d_lock);
 		door_oneway_drop(previous);
 		mtx_lock(&door->d_lock);
@@ -1049,6 +1487,7 @@ door_completion_read(struct door *door, struct uio *uio, struct thread *td)
 			error = EMSGSIZE;
 		} else {
 			door_call_hold(call); /* Copyout survives concurrent revoke. */
+			door_send_possible_notify_locked(door);
 			mtx_unlock(&door->d_lock);
 			error = uiomove(call->dc_request.dx_buffer,
 			    (int)call->dc_request.dx_size, uio);
@@ -1070,6 +1509,7 @@ door_completion_read(struct door *door, struct uio *uio, struct thread *td)
 	}
 
 	door->d_completion_reading = false;
+	door_send_possible_notify_locked(door);
 	mtx_unlock(&door->d_lock);
 	if (call != NULL)
 		door_call_drop(call); /* Copyout reference, not the retained event. */
@@ -1155,6 +1595,10 @@ static void
 door_fd_bundle_drop(struct door_fd_bundle *bundle, struct thread *td)
 {
 	uint32_t i;
+	door_gc_record_drop(bundle->df_gc);
+	bundle->df_gc = NULL;
+	door_receive_guard_drop(bundle->df_receive_guard);
+	bundle->df_receive_guard = NULL;
 	if (bundle->df_files != NULL) {
 		for (i = 0; i < bundle->df_count; i++) {
 			if (bundle->df_files[i] != NULL) {
@@ -1238,8 +1682,8 @@ fail:
 }
 
 static int
-door_fd_bundle_install(struct thread *td, struct door_fd_bundle *bundle,
-    uint64_t out_ptr, uint32_t capacity, int *legacy_out)
+door_fd_bundle_install_flags(struct thread *td, struct door_fd_bundle *bundle,
+    uint64_t out_ptr, uint32_t capacity, int *legacy_out, int flags)
 {
 	struct door_kdesc *out;
 	uint32_t i;
@@ -1257,8 +1701,12 @@ door_fd_bundle_install(struct thread *td, struct door_fd_bundle *bundle,
 	out = mallocarray(
 	    bundle->df_count, sizeof(*out), M_DOORFS, M_WAITOK | M_ZERO);
 	for (i = 0; i < bundle->df_count; i++) {
-		error = finstall(td, bundle->df_files[i], &out[i].dd_fd, 0,
-		    &bundle->df_caps[i]);
+		struct filecaps caps;
+
+		filecaps_init(&caps);
+		(void)filecaps_copy(&bundle->df_caps[i], &caps, true);
+		error = finstall(td, bundle->df_files[i], &out[i].dd_fd, flags, &caps);
+		filecaps_free(&caps);
 		if (error != 0)
 			goto rollback;
 		/* MOVE is a sender-side transfer instruction, not receiver state. */
@@ -1279,6 +1727,14 @@ rollback:
 		fdclose(td, bundle->df_files[i], out[i].dd_fd);
 	free(out, M_DOORFS);
 	return (error);
+}
+
+static int
+door_fd_bundle_install(struct thread *td, struct door_fd_bundle *bundle,
+    uint64_t out_ptr, uint32_t capacity, int *legacy_out, int flags)
+{
+    return (door_fd_bundle_install_flags(td, bundle, out_ptr, capacity,
+        legacy_out, flags));
 }
 
 static bool
@@ -1361,12 +1817,12 @@ door_server_find_locked(struct door *door, struct thread *td)
 }
 
 int
-door_server_bind(struct door *door, struct thread *td)
+door_server_bind_epoch(struct door *door, struct thread *td, uint64_t epoch)
 {
 	struct door_server_binding *ds;
 	int error;
 
-	if (door->d_completion_manual)
+	if (door->d_completion_manual || door->d_receive_manual)
 		return (EOPNOTSUPP);
 
 	if (__predict_false(td->td_door_server != NULL))
@@ -1395,7 +1851,11 @@ door_server_bind(struct door *door, struct thread *td)
 		return (error);
 	}
 
-	if (door_server_find_locked(door, td) != NULL)
+    if (epoch != 0 && epoch != door->d_receive_epoch)
+        error = ESTALE;
+    else if (door->d_callback_needs_attach && !door->d_callback_configured)
+        error = EBUSY;
+    else if (door_server_find_locked(door, td) != NULL)
 		error = EINVAL;
 	else if (door->d_server_count >= door_max_servers_per_door)
 		error = EAGAIN;
@@ -1405,6 +1865,12 @@ door_server_bind(struct door *door, struct thread *td)
 		 * descriptor used to bind is only a lookup handle; closing
 		 * or duplicating that descriptor does not affect the binding.
 		 */
+        ds->ds_receive_epoch = door->d_receive_epoch;
+        if (door->d_callback_needs_attach && door->d_callback_pool_target == 0) {
+            door->d_callback_needs_attach = false;
+            door->d_callback_configured = false;
+            door->d_callback_paused = false;
+        }
 		door_hold(door);
 		ds->ds_door_ref = true;
 		LIST_INSERT_HEAD(&door->d_servers, ds, ds_link);
@@ -1433,6 +1899,106 @@ door_server_bind(struct door *door, struct thread *td)
 		free(ds, M_DOORFS);
 	}
 	return (error);
+}
+
+int
+door_callback_control(struct door *door, struct thread *td,
+    struct door_ioc_callback_control *arg)
+{
+    struct door_server_binding *ds;
+    uint32_t ready;
+    int error;
+
+    if (arg->dicb_version != DOOR_ABI_VERSION || arg->dicb_reserved != 0 ||
+        arg->dicb_operation < DOOR_CALLBACK_QUERY ||
+        arg->dicb_operation > DOOR_CALLBACK_ABORT_POOL)
+        return (EINVAL);
+    if (arg->dicb_operation == DOOR_CALLBACK_BIND) {
+        if (arg->dicb_epoch == 0 || arg->dicb_cookie != 0 || arg->dicb_attributes != 0)
+            return (EINVAL);
+        return (door_server_bind_epoch(door, td, arg->dicb_epoch));
+    }
+    error = door_owner_lock(door, td->td_proc);
+    if (error != 0)
+        return (error);
+    if (door->d_receive_manual || door->d_completion_manual)
+        error = EOPNOTSUPP;
+    else if (arg->dicb_operation == DOOR_CALLBACK_QUERY) {
+        arg->dicb_epoch = door->d_receive_epoch;
+        arg->dicb_cookie = door->d_cookie;
+        arg->dicb_attributes = door->d_attributes;
+    } else if (arg->dicb_epoch == 0)
+        error = EINVAL;
+    else if (arg->dicb_epoch != door->d_receive_epoch)
+        error = ESTALE;
+    else if (!door->d_callback_needs_attach || door->d_callback_offer != NULL)
+        error = EALREADY;
+    else if ((arg->dicb_operation == DOOR_CALLBACK_CONFIGURE ||
+        arg->dicb_operation == DOOR_CALLBACK_CONFIGURE_POOL) &&
+        !door_shm_transfer_ready_locked(door, td))
+        error = EBUSY;
+    else if (arg->dicb_operation == DOOR_CALLBACK_CONFIGURE) {
+        if (arg->dicb_attributes != 0)
+            error = EINVAL;
+        else if ((door->d_attributes & DOOR_PRIVCREATE) != 0)
+            error = EOPNOTSUPP;
+        else {
+            door->d_cookie = arg->dicb_cookie;
+            door->d_callback_configured = true;
+        }
+    } else if (arg->dicb_operation == DOOR_CALLBACK_CONFIGURE_POOL) {
+        if ((door->d_attributes & DOOR_PRIVCREATE) == 0)
+            error = EOPNOTSUPP;
+        else if (arg->dicb_attributes == 0 ||
+            arg->dicb_attributes > door_max_servers_per_door)
+            error = EINVAL;
+        else if (door->d_callback_configured)
+            error = EBUSY;
+        else if (door->d_receive_epoch == UINT64_MAX)
+            error = EOVERFLOW; /* reserve an epoch for startup rollback */
+        else {
+            door->d_cookie = arg->dicb_cookie;
+            door->d_callback_pool_target = arg->dicb_attributes;
+            door->d_callback_configured = true;
+        }
+    } else if (arg->dicb_cookie != 0 || arg->dicb_attributes != 0)
+        error = EINVAL;
+    else if (!door->d_callback_configured || door->d_callback_pool_target == 0)
+        error = EINVAL;
+    else if (arg->dicb_operation == DOOR_CALLBACK_ACTIVATE_POOL) {
+        ready = 0;
+        LIST_FOREACH(ds, &door->d_servers, ds_link) {
+            if (ds->ds_receive_epoch == door->d_receive_epoch)
+                ready++;
+        }
+        if (ready < door->d_callback_pool_target)
+            error = EBUSY;
+        else {
+            door->d_callback_pool_target = 0;
+            door->d_callback_configured = false;
+            door->d_callback_needs_attach = false;
+            door->d_callback_paused = false;
+            door_callback_notify_locked(door);
+        }
+    } else {
+        /* No staged worker has seen a request. Retire it on its own thread,
+         * preserving both queue ownership and the ability to retry attach. */
+        KASSERT(door->d_receive_epoch != UINT64_MAX, ("xattach rollback epoch"));
+        door->d_receive_epoch++;
+        door_shm_rebind_epoch_locked(door, door->d_receive_epoch - 1);
+        door->d_callback_pool_target = 0;
+        door->d_callback_configured = false;
+        door->d_cookie = 0;
+        door_callback_notify_locked(door);
+    }
+    mtx_unlock(&door->d_lock);
+    return (error);
+}
+
+int
+door_server_bind(struct door *door, struct thread *td)
+{
+    return (door_server_bind_epoch(door, td, 0));
 }
 
 /*
@@ -1693,19 +2259,62 @@ door_call_assign_id_locked(struct door *door, struct door_call *call,
  return (0);
 }
 
+/* Complete the original async ID under its own endpoint lock. The winner has
+ * already detached dr_async_origin under dr_lock, which must not remain held
+ * here. Keep dc_forward_detached as the root marker until final call release:
+ * its completion is ordinary async, not another forwarded-child publication. */
+static void
+door_forward_async_complete_locked(struct door *source, struct door_call *origin,
+    int status, uint8_t *data, size_t size, struct door_async_batch *batch)
+{
+	mtx_assert(&source->d_lock, MA_OWNED);
+	KASSERT(origin->dc_async && origin->dc_forward_detached &&
+	    origin->dc_state == DOOR_CALL_ACTIVE,
+	    ("invalid async forward completion anchor"));
+	TAILQ_REMOVE(&source->d_active, origin, dc_link);
+	door_call_id_remove_locked(source, origin);
+	source->d_active_count--;
+	origin->dc_state = DOOR_CALL_DONE;
+	origin->dc_error = status;
+	door_async_schedule_locked(source, origin, status, data, size, batch);
+	door_call_drop(origin); /* independent reply object's root ownership */
+}
+
 /* Cancel a call while d_lock is held. */
 static int
 door_cancel_call_locked(struct door *door, struct door_call *call, int error,
     struct door_async_batch *batch)
 {
+	struct door_forward_reply *reply;
 	bool active;
 
+	if (call->dc_forward_detached && call->dc_async) {
+		reply = call->dc_forward_reply;
+		mtx_lock(&reply->dr_lock);
+		if (reply->dr_done) {
+			mtx_unlock(&reply->dr_lock);
+			return (EALREADY);
+		}
+		KASSERT(reply->dr_async_origin == call,
+		    ("async forward cancellation anchor mismatch"));
+		reply->dr_done = true;
+		reply->dr_error = error;
+		reply->dr_receiver_lost = true;
+		(void)door_forward_reply_wake_locked(reply, false);
+		reply->dr_async_origin = NULL;
+		mtx_unlock(&reply->dr_lock);
+		door_forward_async_complete_locked(door, call, error, NULL, 0, batch);
+		return (0);
+	}
+	if (call->dc_forward_detached)
+		return (door_forward_reply_cancel(call->dc_forward_reply, error));
 	active = call->dc_state == DOOR_CALL_ACTIVE;
 	switch (call->dc_state) {
 	case DOOR_CALL_PENDING:
 		TAILQ_REMOVE(&door->d_pending, call, dc_link);
 		door_call_id_remove_locked(door, call);
 		door->d_pending_count--;
+		door_receiver_notify_locked(door);
 		break;
 	case DOOR_CALL_ACTIVE:
 		break;
@@ -1826,6 +2435,23 @@ door_check_limits_locked(
 	return (0);
 }
 
+/* Request-only graph admission. Retain reservations until the private
+ * bundle is dropped, including active/detached retention. This deliberately
+ * favors safe conservative rejection over inferring recipient FD reachability. */
+static int
+door_request_limits_locked(struct door *door, struct door_call *call,
+    size_t size, uint32_t count)
+{
+    int error = door_check_limits_locked(door, size, count);
+    if (error == 0)
+        error = door_gc_bundle_prepare(door, call);
+    if (error == 0)
+        error = door_receive_guard_prepare(door, call->dc_request_fds.df_files,
+            call->dc_request_fds.df_count,
+            &call->dc_request_fds.df_receive_guard);
+    return (error);
+}
+
 /*
  * Default limits are immutable until the first successful SETPARAM:
  *
@@ -1889,12 +2515,10 @@ door_setparam(struct door *door, struct door_ioc_param *arg, struct thread *td)
 		return (EINVAL);
 	if (arg->dip_value > SIZE_MAX)
 		return (ERANGE);
-	if (!door_is_owner(door, td->td_proc))
-		return (EPERM);
-
 	value = (size_t)arg->dip_value;
-	error = 0;
-	mtx_lock(&door->d_lock);
+	error = door_owner_lock_any(door, td->td_proc);
+	if (error != 0)
+		return (error);
 	if (door->d_revoked) {
 		error = EBADF;
 		goto out;
@@ -1947,6 +2571,16 @@ door_async_task(void *context, int pending __unused)
 	size_t size;
 
 	origin = context;
+	if (origin->dc_forward_detached && origin->dc_forward_reply != NULL)
+		door_reply_watch_finish(origin->dc_forward_reply);
+	if (origin->dc_forward_reply != NULL && !origin->dc_forward_detached) {
+		door_forward_finish(origin);
+		door_call_drop(origin); /* completion task */
+#ifdef DOORFS_TEST
+		door_test_async_end();
+#endif
+		return;
+	}
 
 	target = origin->dc_async_target;
 	size = sizeof(header) + origin->dc_async_result_size;
@@ -2010,6 +2644,7 @@ door_async_task(void *context, int pending __unused)
 		if (ds != NULL)
 			door_server_wake_async_locked(ds);
 	}
+	door_send_possible_notify_locked(target);
 	mtx_unlock(&target->d_lock);
 
 	door_call_local_drop(event);
@@ -2036,10 +2671,57 @@ door_async_batch_flush(struct door_async_batch *batch)
 		next = call->dc_async_enqueue_next;
 		call->dc_async_enqueue_next = NULL;
 
-		/* Queue only after unlock: reciprocal RPCs must not nest Door locks. */
-		taskqueue_enqueue(taskqueue_thread, &call->dc_async_task);
+		/* A departing worker must publish before its thread can disappear:
+		 * the transferred continuation still names that worker as peer.
+		 * Lifecycle publication is asynchronous (no successor reservation)
+		 * and touches only the independent reply lock, never another Door. */
+		if (call->dc_forward_reply != NULL && !call->dc_forward_detached) {
+			door_forward_finish(call);
+			door_call_drop(call);
+#ifdef DOORFS_TEST
+			door_test_async_end();
+#endif
+		} else
+			taskqueue_enqueue(taskqueue_thread, &call->dc_async_task);
 	}
 	door_async_batch_init(batch);
+}
+
+/*
+ * RETURN has released its endpoint mutex and detached the server assignment.
+ * Complete the current reply capability in that thread, without a reverse
+ * relay chain. Lifecycle paths publish asynchronously without a successor reservation.
+ */
+static void
+door_async_batch_complete_forward(struct door_async_batch *batch)
+{
+	struct door_call *call;
+
+	while ((call = batch->head) != NULL) {
+		batch->head = call->dc_async_enqueue_next;
+		if (batch->head == NULL)
+			batch->tail = &batch->head;
+		call->dc_async_enqueue_next = NULL;
+
+		if (call->dc_forward_reply == NULL || call->dc_forward_detached) {
+			taskqueue_enqueue(taskqueue_thread, &call->dc_async_task);
+			continue;
+		}
+
+		if (door_forward_publish(call, true)) {
+			/* Consume the exact successor immediately, with no endpoint
+			 * or reply mutex held. Backend remains runnable. Signals,
+			 * affinity changes or preemption may invalidate the reservation;
+			 * the scheduler then selects normally without losing the client. */
+			thread_lock(curthread);
+			mi_switch_shuttle(SW_VOL | SWT_SHUTTLE);
+		}
+		door_call_drop(call); /* scheduled completion reference */
+#ifdef DOORFS_TEST
+		/* Includes post-unlock publication and all resource release. */
+		door_test_async_end();
+#endif
+	}
 }
 
 void
@@ -2066,21 +2748,2444 @@ door_async_schedule_locked(struct door *door, struct door_call *call,
 	call->dc_async_result = result;
 	call->dc_async_result_size = size;
 
-	door_call_hold(call); /* held until completion task exits */
+	door_call_hold(call); /* held until deferred or inline completion exits */
 	call->dc_async_enqueue_next = NULL;
 	*batch->tail = call;
 	batch->tail = &call->dc_async_enqueue_next;
 }
 
+/* Consume the current holder's result without consulting intermediate relays. */
+static bool
+door_forward_publish(struct door_call *child, bool direct)
+{
+	struct door_async_batch batch;
+	struct door_forward_reply *reply;
+	struct door_call *origin;
+	uint8_t *data;
+	size_t size;
+	int status;
+	bool reserved;
+
+	reply = child->dc_forward_reply;
+	origin = NULL;
+	data = NULL;
+	status = child->dc_async_status;
+	size = child->dc_async_result_size;
+	reserved = false;
+	mtx_lock(&reply->dr_lock);
+	if (!reply->dr_done) {
+		if (status == 0 && (size < reply->dr_min || size > reply->dr_max))
+			status = ENOBUFS;
+		reply->dr_done = true;
+		reply->dr_error = status;
+		if (reply->dr_async_origin != NULL) {
+			/* Claim once, then leave dr_lock before touching the source.
+			 * Cancellation uses source -> reply; never invert that order. */
+			origin = reply->dr_async_origin;
+			reply->dr_async_origin = NULL;
+			if (status == 0) {
+				data = child->dc_async_result;
+				child->dc_async_result = NULL;
+			}
+		} else if (status == 0) {
+			reply->dr_data = child->dc_async_result;
+			reply->dr_size = size;
+			child->dc_async_result = NULL;
+		}
+		reserved = door_forward_reply_wake_locked(reply, direct);
+	}
+	mtx_unlock(&reply->dr_lock);
+	/* A reserved sync successor must be consumed without another lock.
+	 * Only async roots can have a completion-target watcher. */
+	if (!reserved)
+		door_reply_watch_finish(reply);
+	if (origin != NULL) {
+		door_async_batch_init(&batch);
+		mtx_lock(&reply->dr_async_source->d_lock);
+		door_forward_async_complete_locked(reply->dr_async_source, origin,
+		    status, data, status == 0 ? size : 0, &batch);
+		mtx_unlock(&reply->dr_async_source->d_lock);
+		door_async_batch_flush(&batch);
+	}
+	return (reserved);
+}
+
+static void
+door_forward_finish(struct door_call *child)
+{
+	(void)door_forward_publish(child, false);
+}
+
+/* Pin each exact file and its restricted filecaps once. Type validation is
+ * against that pinned file, never a second fd lookup. MOVE is committed later. */
+static int
+door_forward_resources_pin(struct thread *td,
+    const struct door_forward_resource *resources, uint32_t count,
+    struct door_fd_bundle *bundle)
+{
+	uint32_t i;
+	bool move_seen = false;
+	int error;
+
+	bzero(bundle, sizeof(*bundle));
+	if (count == 0)
+		return (0);
+	bundle->df_files = mallocarray(count, sizeof(*bundle->df_files), M_DOORFS,
+	    M_WAITOK | M_ZERO);
+	bundle->df_caps = mallocarray(count, sizeof(*bundle->df_caps), M_DOORFS,
+	    M_WAITOK | M_ZERO);
+	bundle->df_source_fds = mallocarray(count, sizeof(*bundle->df_source_fds),
+	    M_DOORFS, M_WAITOK | M_ZERO);
+	bundle->df_flags = mallocarray(count, sizeof(*bundle->df_flags), M_DOORFS,
+	    M_WAITOK | M_ZERO);
+	bundle->df_count = count;
+	for (i = 0; i < count; i++)
+		filecaps_init(&bundle->df_caps[i]);
+	for (i = 0; i < count; i++) {
+		if (resources[i].dfr_fd < 0 ||
+		    (resources[i].dfr_flags & ~(DOOR_FORWARD_RESOURCE_OOL |
+		    DOOR_FORWARD_RESOURCE_MOVE | DOOR_FORWARD_RESOURCE_CAP_ARRAY)) != 0 ||
+            (resources[i].dfr_flags & (DOOR_FORWARD_RESOURCE_OOL |
+            DOOR_FORWARD_RESOURCE_CAP_ARRAY)) == (DOOR_FORWARD_RESOURCE_OOL |
+            DOOR_FORWARD_RESOURCE_CAP_ARRAY)) {
+			error = EINVAL;
+			goto fail;
+		}
+        /* Repeating COPY is useful; an ambiguous repeated source slot with
+         * any MOVE is rejected before commit. Distinct dup aliases are fine. */
+        if (move_seen || (resources[i].dfr_flags & DOOR_FORWARD_RESOURCE_MOVE) != 0) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (resources[j].dfr_fd == resources[i].dfr_fd &&
+                    ((resources[j].dfr_flags | resources[i].dfr_flags) &
+                    DOOR_FORWARD_RESOURCE_MOVE) != 0) {
+                    error = EINVAL;
+                    goto fail;
+                }
+            }
+        }
+        move_seen |= (resources[i].dfr_flags & DOOR_FORWARD_RESOURCE_MOVE) != 0;
+        bundle->df_flags[i] = (resources[i].dfr_flags & DOOR_FORWARD_RESOURCE_MOVE) != 0 ?
+            DOOR_DESC_F_MOVE : 0;
+		bundle->df_source_fds[i] = resources[i].dfr_fd;
+		error = door_capture_fd(td, resources[i].dfr_fd,
+		    &bundle->df_files[i], &bundle->df_caps[i]);
+		if (error == 0 &&
+		    (resources[i].dfr_flags & DOOR_FORWARD_RESOURCE_OOL) != 0 &&
+		    !door_ool_is_file(bundle->df_files[i]))
+			error = EINVAL;
+        if (error == 0 &&
+            (resources[i].dfr_flags & DOOR_FORWARD_RESOURCE_CAP_ARRAY) != 0 &&
+            !door_cap_array_is_file(bundle->df_files[i]))
+            error = EINVAL;
+		if (error != 0)
+			goto fail;
+	}
+	return (0);
+fail:
+	door_fd_bundle_drop(bundle, td);
+	return (error);
+}
+
+static int
+door_forward_ool_capture(struct thread *td, int fd, struct door_fd_bundle *bundle)
+{
+	struct door_forward_resource resource = { fd, DOOR_FORWARD_RESOURCE_OOL };
+
+	return (door_forward_resources_pin(td, &resource, 1, bundle));
+}
+
+static int
+door_forward_resources_capture(struct thread *td, uint64_t ptr, uint32_t count,
+    struct door_fd_bundle *bundle)
+{
+	struct door_forward_resource *resources;
+	int error;
+
+	bzero(bundle, sizeof(*bundle));
+	if (count > DOOR_MAX_DESC)
+		return (E2BIG);
+	if (count == 0)
+		return (ptr == 0 ? 0 : EINVAL);
+	if (ptr == 0)
+		return (EINVAL);
+	resources = mallocarray(count, sizeof(*resources), M_DOORFS, M_WAITOK);
+	error = copyin((const void *)(uintptr_t)ptr, resources,
+	    count * sizeof(*resources));
+	if (error == 0)
+		error = door_forward_resources_pin(td, resources, count, bundle);
+	free(resources, M_DOORFS);
+	return (error);
+}
+
+/* Source and reply locks are held. Capture original reply policy at admission. */
+static void
+door_forward_reply_policy_locked(struct door *source, struct door_call *parent,
+    struct door_forward_reply *reply)
+{
+    door_reply_resource_bind_locked(reply, source, parent);
+	reply->dr_accept_desc = (source->d_attributes & DOOR_REFUSE_DESC) == 0 &&
+	    (!parent->dc_async || parent->dc_async_reply_desc);
+	reply->dr_desc_max = source->d_desc_max;
+	reply->dr_min = source->d_data_min;
+	reply->dr_max = MIN(source->d_data_max, DOOR_FORWARD_DATA_MAX);
+}
+
+/* Source -> reply locks are held; all fallible preparation is complete. */
+static void
+door_forward_detach_locked(struct door *source, struct door_server_binding *ds,
+    struct door_call *parent, struct door_forward_reply *reply)
+{
+	if (parent->dc_forward_reply == NULL) {
+		/* Revoke skips this original ID/completion anchor. */
+		refcount_acquire(&reply->dr_refs);
+		parent->dc_forward_reply = reply;
+		parent->dc_forward_detached = true;
+		if (parent->dc_async) {
+			/* Preserve its ID, reserved completion slot and reply mode.
+			 * No submitter thread or intermediate relay is retained. */
+			door_call_hold(parent);
+			reply->dr_async_origin = parent;
+			reply->dr_async_source = source;
+			door_hold(source);
+		} else {
+			reply->dr_client = parent->dc_client_td;
+			reply->dr_peer = parent->dc_server_td;
+			reply->dr_wchan = &parent->dc_cv;
+			reply->dr_legacy_cv = &parent->dc_cv;
+		}
+	} else {
+		/* The old holder leaves its service before the new one enters.
+		 * No intermediate call or endpoint is retained for the reply. */
+		TAILQ_REMOVE(&source->d_active, parent, dc_link);
+		door_call_id_remove_locked(source, parent);
+		source->d_active_count--;
+		parent->dc_state = DOOR_CALL_DONE;
+	}
+	parent->dc_server_delivered = true;
+	parent->dc_server_td = NULL;
+	ds->ds_call = NULL;
+	door_server_set_waiting_locked(source, ds, false);
+}
+
+/*
+ * Commit ownership changes under address-ordered endpoint locks, then the
+ * independent reply lock. The first call remains only as the client's ID
+ * anchor; intermediate calls leave their service queues on successful transfer.
+ * A reply publisher never takes an endpoint lock while holding dr_lock.
+ */
+int
+door_forward_bound(struct door *target, struct thread *td,
+    const struct door_ioc_forward *arg,
+    const struct door_ioc_forward_resources *resources)
+{
+	struct door_server_binding *ds, *next;
+	struct door_forward_reply *reply;
+	struct door_call *parent, *child;
+	struct door *source, *first, *second;
+	size_t size;
+	bool ool, descriptors, move;
+	int error;
+
+	descriptors = resources != NULL;
+	ool = (arg->dif_flags & DOOR_FORWARD_F_OOL) != 0;
+	if (arg->dif_version != DOOR_ABI_VERSION ||
+	    (arg->dif_flags & ~DOOR_FORWARD_F_OOL) != 0 ||
+	    (!ool && arg->dif_reserved != 0) ||
+	    (ool && arg->dif_reserved > INT_MAX) || arg->dif_call_id == 0)
+		return (EINVAL);
+	if (resources != NULL && (arg->dif_flags != 0 ||
+	    resources->difr_reserved != 0 ||
+	    (resources->difr_count == 0 && resources->difr_resources_ptr != 0) ||
+	    (resources->difr_count != 0 && resources->difr_resources_ptr == 0)))
+		return (EINVAL);
+	if (resources != NULL && resources->difr_count > DOOR_MAX_DESC)
+		return (E2BIG);
+	descriptors |= ool;
+	if (arg->dif_request_size > DOOR_FORWARD_DATA_MAX)
+		return (EMSGSIZE);
+	if (arg->dif_request_size != 0 && arg->dif_request_ptr == 0)
+		return (EFAULT);
+
+	ds = td->td_door_server;
+	if (ds == NULL || ds->ds_td != td || ds->ds_door == NULL)
+		return (EPERM);
+	source = ds->ds_door;
+	if (source == target)
+		return (ELOOP);
+
+	mtx_lock(&source->d_lock);
+	parent = ds->ds_call;
+	if (parent == NULL || parent->dc_id != arg->dif_call_id ||
+	    parent->dc_state != DOOR_CALL_ACTIVE) {
+		mtx_unlock(&source->d_lock);
+		return (ECANCELED);
+	}
+	/* Pin the invocation and its immutable credentials across snapshot copyin. */
+	door_call_hold(parent);
+	door_hold(source);
+	reply = parent->dc_forward_reply;
+	if (reply != NULL)
+		refcount_acquire(&reply->dr_refs);
+	mtx_unlock(&source->d_lock);
+	if (reply == NULL)
+		reply = door_forward_reply_alloc();
+
+	child = door_call_alloc_fixed();
+	refcount_init(&child->dc_refs, 1);
+	child->dc_forward_reply = reply;
+	child->dc_forward_depth = parent->dc_forward_depth + 1;
+	child->dc_state = DOOR_CALL_PENDING;
+	child->dc_type = DOOR_CALL_RPC;
+	child->dc_oneway = true; /* internal queue/server reference protocol */
+	child->dc_async = true;
+	child->dc_cred = parent->dc_cred != NULL ? crhold(parent->dc_cred) : NULL;
+	child->dc_pid = parent->dc_pid;
+	TASK_INIT(&child->dc_async_task, 0, door_async_task, child);
+
+	/* The target FD and CAP_DOOR_CALL authorize this delegation, just as
+	 * they authorize a nested CALL. Prison policy was checked when the
+	 * capability was opened. Retain the original identity for door_cred(),
+	 * but do not require it to independently open the destination service. */
+	error = child->dc_cred == NULL ? ENOTSUP : 0;
+	if (error != 0)
+		goto fail;
+
+	size = (size_t)arg->dif_request_size;
+	if (size != 0) {
+		child->dc_request.dx_buffer = malloc(size, M_DOORFS, M_WAITOK);
+		child->dc_request.dx_size = size;
+		child->dc_request.dx_mode = DOOR_XFER_BUFFER;
+		child->dc_request.dx_buffer_owned = true;
+		error = copyin((const void *)(uintptr_t)arg->dif_request_ptr,
+		    child->dc_request.dx_buffer, size);
+		if (error != 0)
+			goto fail;
+	}
+	if (ool) {
+		error = door_forward_ool_capture(td, (int)arg->dif_reserved,
+		    &child->dc_request_fds);
+		if (error != 0)
+			goto fail;
+	}
+	if (resources != NULL) {
+		error = door_forward_resources_capture(td, resources->difr_resources_ptr,
+		    resources->difr_count, &child->dc_request_fds);
+		if (error != 0)
+			goto fail;
+	}
+    move = door_fd_bundle_has_move(&child->dc_request_fds);
+    child->dc_early_dispatch = move;
+    atomic_store_rel_int(&child->dc_request_ready, !move);
+
+	first = (uintptr_t)source < (uintptr_t)target ? source : target;
+	second = first == source ? target : source;
+	mtx_lock(&first->d_lock);
+	mtx_lock_flags(&second->d_lock, MTX_DUPOK);
+	/* Endpoint -> reply is the only nested reply-lock order. Publication
+	 * and client waiting never acquire an endpoint while holding dr_lock. */
+	mtx_lock(&reply->dr_lock);
+	if (reply->dr_done)
+		error = ECANCELED;
+	else if (source->d_revoked || target->d_revoked || target->d_orphaning)
+		error = EBADF;
+	else if (ds->ds_call != parent || parent->dc_state != DOOR_CALL_ACTIVE)
+		error = ECANCELED;
+	else if ((source->d_attributes & DOOR_ALLOW_FORWARD) == 0 ||
+	    (target->d_attributes & DOOR_ALLOW_FORWARD) == 0)
+		error = EPERM;
+	else if (parent->dc_type != DOOR_CALL_RPC ||
+	    (parent->dc_oneway && !parent->dc_async) ||
+	    (parent->dc_async && parent->dc_forward_reply == NULL &&
+	    (!parent->dc_async_reserved || parent->dc_async_target == NULL)) ||
+	    parent->dc_shm_region != NULL ||
+	    (parent->dc_early_dispatch &&
+	    (!descriptors || atomic_load_acq_int(&parent->dc_request_ready) == 0)) ||
+	    (!descriptors && parent->dc_request_fds.df_count != 0) ||
+	    target->d_completion_manual || (target->d_attributes & DOOR_ONEWAY) != 0)
+		error = ENOTSUP;
+	else if (child->dc_forward_depth > DOOR_FORWARD_MAX_DEPTH)
+		error = ELOOP;
+	else if (target->d_pending_count + target->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+		error = EAGAIN;
+	else
+		error = door_request_limits_locked(target, child, size,
+		    child->dc_request_fds.df_count);
+
+	if (error == 0) {
+		do {
+			child->dc_id = target->d_next_call_id++;
+			if (target->d_next_call_id == 0)
+				target->d_next_call_id = 1;
+		} while (door_call_check_id_locked(target, child->dc_id) != 0);
+
+        if (parent->dc_forward_reply == NULL)
+            door_forward_reply_policy_locked(source, parent, reply);
+        door_forward_detach_locked(source, ds, parent, reply);
+	}
+	mtx_unlock(&reply->dr_lock);
+	if (error == 0) {
+		/* Ownership has committed. The client/server references and the
+		 * temporary pin keep parent alive; revoke now skips its detached
+		 * client anchor. No later operation needs the source interlock.
+		 * In particular, do not hold it across target dispatch or scheduler
+		 * locks: otherwise every client of the source spins behind them. */
+		mtx_unlock(&source->d_lock);
+		door_call_hold(child); /* pending or server ownership */
+		next = door_call_dispatch_locked(target, child);
+		if (next != NULL) {
+			/* Activation retargets directly from the previous holder to
+			 * this worker. The target lock pins its thread through wake;
+			 * a binding reference alone would not prevent thread exit. */
+			door_server_wake_async_locked(next);
+		} else {
+			/* A queued child has no worker yet. Clear the old peer
+			 * before the forwarding thread may return or exit. */
+			mtx_lock(&reply->dr_lock);
+			door_forward_reply_retarget_locked(reply, NULL);
+			mtx_unlock(&reply->dr_lock);
+		}
+        mtx_unlock(&target->d_lock);
+        /* The child remains private to receivers until all MOVE closes finish.
+         * Its local pin survives even if cancel/revoke removes queue ownership.
+         * No endpoint/reply lock may be held across a final source-file close. */
+        if (move) {
+            door_fd_bundle_move_sources(td, target, child, &child->dc_request_fds);
+            mtx_lock(&target->d_lock);
+            atomic_store_rel_int(&child->dc_request_ready, 1);
+            cv_broadcast(&child->dc_cv);
+            door_receiver_notify_locked(target);
+            mtx_unlock(&target->d_lock);
+        }
+		door_call_drop(parent); /* old relay server ownership */
+	} else {
+		mtx_unlock(&second->d_lock);
+		mtx_unlock(&first->d_lock);
+	}
+fail:
+	door_call_drop(child); /* snapshot/local */
+	door_call_drop(parent); /* temporary pin across snapshot */
+	door_drop(source);
+	return (error);
+}
+
+static void door_fd_bundle_prepend_ool(struct door_fd_bundle *);
+
+/* Atomic MAKE/MOVE construction and native delegation share one commit. */
+int
+door_forward_cap_array_bound(struct door *target, struct thread *td,
+    const struct door_ioc_forward_cap_array *extended)
+{
+    const struct door_ioc_forward *arg = &extended->difca_forward;
+    struct door_cap_array_txn *txn = NULL;
+    struct door_server_binding *ds, *next;
+    struct door_forward_reply *reply;
+    struct door_call *parent, *child;
+    struct door *source, *completion;
+    size_t size;
+    int error;
+
+    if (arg->dif_version != DOOR_ABI_VERSION || arg->dif_flags != 0 ||
+        arg->dif_reserved != 0 || arg->dif_call_id == 0 ||
+        extended->difca_reserved != 0 ||
+        (extended->difca_count == 0) != (extended->difca_entries == 0))
+        return (EINVAL);
+    if (extended->difca_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    if (arg->dif_request_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    if (arg->dif_request_size != 0 && arg->dif_request_ptr == 0)
+        return (EFAULT);
+
+    ds = td->td_door_server;
+    if (ds == NULL || ds->ds_td != td || !ds->ds_linked ||
+        !ds->ds_door_ref || ds->ds_door == NULL)
+        return (EPERM);
+    source = ds->ds_door;
+    if (source == target)
+        return (ELOOP);
+
+    mtx_lock(&source->d_lock);
+    parent = ds->ds_call;
+    if (parent == NULL || parent->dc_id != arg->dif_call_id ||
+        parent->dc_state != DOOR_CALL_ACTIVE) {
+        mtx_unlock(&source->d_lock);
+        return (ECANCELED);
+    }
+    /* Pin the invocation and its immutable credentials across snapshot copyin. */
+    door_call_hold(parent);
+    door_hold(source);
+    reply = parent->dc_forward_reply;
+    if (reply != NULL)
+        refcount_acquire(&reply->dr_refs);
+    mtx_unlock(&source->d_lock);
+    completion = reply == NULL && parent->dc_async ? parent->dc_async_target : NULL;
+    if (reply == NULL)
+        reply = door_forward_reply_alloc();
+
+    child = door_call_alloc_fixed();
+    refcount_init(&child->dc_refs, 1);
+    child->dc_forward_reply = reply;
+    child->dc_forward_depth = parent->dc_forward_depth + 1;
+    child->dc_state = DOOR_CALL_PENDING;
+    child->dc_type = DOOR_CALL_RPC;
+    child->dc_oneway = true; /* internal queue/server reference protocol */
+    child->dc_async = true;
+    child->dc_cred = parent->dc_cred != NULL ? crhold(parent->dc_cred) : NULL;
+    child->dc_pid = parent->dc_pid;
+    TASK_INIT(&child->dc_async_task, 0, door_async_task, child);
+
+    /* The target FD and CAP_DOOR_CALL authorize this delegation, just as
+     * they authorize a nested CALL. Prison policy was checked when the
+     * capability was opened. Retain the original identity for door_cred(),
+     * but do not require it to independently open the destination service. */
+    error = child->dc_cred == NULL ? ENOTSUP : 0;
+    if (error != 0)
+        goto fail;
+
+    size = (size_t)arg->dif_request_size;
+    if (size != 0) {
+        child->dc_request.dx_buffer = malloc(size, M_DOORFS, M_WAITOK);
+        child->dc_request.dx_size = size;
+        child->dc_request.dx_mode = DOOR_XFER_BUFFER;
+        child->dc_request.dx_buffer_owned = true;
+        error = copyin((const void *)(uintptr_t)arg->dif_request_ptr,
+            child->dc_request.dx_buffer, size);
+        if (error != 0)
+            goto fail;
+    }
+    /* A closed root completion can leave the already delivered callback
+     * active. It must not authorize a fresh MAKE/MOVE admission. The parent
+     * pin keeps this original caller's completion alive; ownership is foreign. */
+    if (completion != NULL) {
+        mtx_lock(&completion->d_lock);
+        error = completion->d_revoked || completion->d_orphaning ? ECANCELED : 0;
+        mtx_unlock(&completion->d_lock);
+        if (error != 0)
+            goto fail;
+    }
+    error = door_cap_array_prepare(td, extended->difca_entries,
+        extended->difca_count, target, &txn);
+    if (error != 0)
+        goto fail;
+    error = door_cap_array_txn_add_endpoint(txn, source);
+    if (error != 0)
+        goto fail;
+    if (completion != NULL) {
+        error = door_cap_array_txn_add_endpoint(txn, completion);
+        if (error != 0)
+            goto fail;
+    }
+    door_fd_bundle_prepend_ool(&child->dc_request_fds);
+    child->dc_request_fds.df_files[0] = door_cap_array_txn_file(txn);
+    error = door_cap_array_guard_prepare(txn, target,
+        &child->dc_request_fds.df_receive_guard);
+    if (error != 0)
+        goto fail;
+    child->dc_early_dispatch = true;
+    atomic_store_rel_int(&child->dc_request_ready, 0);
+    error = door_cap_array_txn_lock(td, txn);
+    if (error != 0)
+        goto fail;
+    /* Endpoint -> reply is the only nested reply-lock order. Publication
+     * and client waiting never acquire an endpoint while holding dr_lock. */
+    mtx_lock(&reply->dr_lock);
+    if (reply->dr_done)
+        error = ECANCELED;
+    else if (reply->dr_ool_busy)
+        error = EBUSY;
+    else if (source->d_revoked || source->d_orphaning || target->d_revoked || target->d_orphaning)
+        error = EBADF;
+    else if (ds->ds_call != parent || parent->dc_state != DOOR_CALL_ACTIVE)
+        error = ECANCELED;
+    else if ((source->d_attributes & DOOR_ALLOW_FORWARD) == 0 ||
+        (target->d_attributes & DOOR_ALLOW_FORWARD) == 0)
+        error = EPERM;
+    else if (parent->dc_type != DOOR_CALL_RPC ||
+        (parent->dc_oneway && (!parent->dc_async || !parent->dc_server_delivered)) ||
+        (parent->dc_async && parent->dc_forward_reply == NULL &&
+        (!parent->dc_async_reserved || parent->dc_async_target == NULL)) ||
+        parent->dc_shm_region != NULL ||
+        parent->dc_forward_detached ||
+        atomic_load_acq_int(&parent->dc_request_ready) == 0 ||
+        target->d_completion_manual || (target->d_attributes & DOOR_ONEWAY) != 0)
+        error = ENOTSUP;
+    else if (child->dc_forward_depth > DOOR_FORWARD_MAX_DEPTH)
+        error = ELOOP;
+    else if (target->d_pending_count + target->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+        error = EAGAIN;
+    else
+        error = door_request_limits_locked(target, child, size,
+            child->dc_request_fds.df_count);
+
+    if (error == 0) {
+        do {
+            child->dc_id = target->d_next_call_id++;
+            if (target->d_next_call_id == 0)
+                target->d_next_call_id = 1;
+        } while (door_call_check_id_locked(target, child->dc_id) != 0);
+
+        if (parent->dc_forward_reply == NULL)
+            door_forward_reply_policy_locked(source, parent, reply);
+        door_cap_array_commit_locked(txn);
+        door_forward_detach_locked(source, ds, parent, reply);
+    }
+    mtx_unlock(&reply->dr_lock);
+    if (error == 0) {
+        /* Ownership has committed. The client/server references and the
+         * temporary pin keep parent alive; revoke now skips its detached
+         * client anchor. No later operation needs the source interlock.
+         * In particular, do not hold it across target dispatch or scheduler
+         * locks: otherwise every client of the source spins behind them. */
+        door_cap_array_txn_unlock_except(txn, target);
+        door_call_hold(child); /* pending or server ownership */
+        next = door_call_dispatch_locked(target, child);
+        if (next != NULL) {
+            /* Activation retargets directly from the previous holder to
+             * this worker. The target lock pins its thread through wake;
+             * a binding reference alone would not prevent thread exit. */
+            door_server_wake_async_locked(next);
+        } else {
+            /* A queued child has no worker yet. Clear the old peer
+             * before the forwarding thread may return or exit. */
+            mtx_lock(&reply->dr_lock);
+            door_forward_reply_retarget_locked(reply, NULL);
+            mtx_unlock(&reply->dr_lock);
+        }
+        mtx_unlock(&target->d_lock);
+        /* The child remains private to receivers until all MOVE closes finish.
+         * Its local pin survives even if cancel/revoke removes queue ownership.
+         * No endpoint/reply lock may be held across a final source-file close. */
+        door_cap_array_finish(td, txn);
+        mtx_lock(&target->d_lock);
+        atomic_store_rel_int(&child->dc_request_ready, 1);
+        cv_broadcast(&child->dc_cv);
+        door_receiver_notify_locked(target);
+        mtx_unlock(&target->d_lock);
+        door_call_drop(parent); /* old relay server ownership */
+    } else {
+        door_cap_array_txn_unlock(txn);
+    }
+fail:
+    door_call_drop(child); /* snapshot/local */
+    door_call_drop(parent); /* temporary pin across snapshot */
+    door_drop(source);
+    door_cap_array_txn_drop(td, txn);
+    return (error);
+}
+
+/* A provisional ID/capacity reservation is private to admission, never queued.
+ * VM consume and source closes run without endpoint/reply locks. After consume
+ * only dispatch or terminal discard remains; no returned failure may hide it. */
+static int
+door_forward_ool_consume_impl(struct door *target, struct thread *td,
+    const struct door_ioc_forward_ool *extended, const struct door_ool_batch *sources)
+{
+    const struct door_ioc_forward_resources *vector = &extended->difo_forward;
+    const struct door_ioc_forward *arg = &vector->difr_forward;
+    struct door_server_binding *ds, *next;
+    struct door_forward_reply *reply;
+    struct door_async_batch batch;
+    struct door_call *parent, *child;
+    struct door *source, *first, *second;
+    uint32_t ool_count = sources != NULL ? sources->count : 1;
+    bool transfer, detached;
+    size_t size;
+    int error;
+
+    if (arg->dif_version != DOOR_ABI_VERSION || arg->dif_flags != 0 ||
+        arg->dif_reserved != 0 || arg->dif_call_id == 0 ||
+        vector->difr_reserved != 0 ||
+        (vector->difr_count == 0 && vector->difr_resources_ptr != 0) ||
+        (vector->difr_count != 0 && vector->difr_resources_ptr == 0))
+        return (EINVAL);
+    if (ool_count > DOOR_OOL_CONSUMEV_MAX || vector->difr_count > DOOR_MAX_DESC - ool_count)
+        return (E2BIG);
+    if (arg->dif_request_size > DOOR_FORWARD_DATA_MAX ||
+        extended->difo_size > DOOR_OOL_DATA_MAX)
+        return (EMSGSIZE);
+    if (arg->dif_request_size != 0 && arg->dif_request_ptr == 0)
+        return (EFAULT);
+    ds = td->td_door_server;
+    if (ds == NULL || ds->ds_td != td || !ds->ds_linked ||
+        !ds->ds_door_ref || ds->ds_door == NULL)
+        return (EPERM);
+    source = ds->ds_door;
+    if (source == target)
+        return (ELOOP);
+    mtx_lock(&source->d_lock);
+    parent = ds->ds_call;
+    if (parent == NULL || parent->dc_id != arg->dif_call_id ||
+        parent->dc_state != DOOR_CALL_ACTIVE) {
+        mtx_unlock(&source->d_lock);
+        return (ECANCELED);
+    }
+    door_call_hold(parent);
+    door_hold(source);
+    reply = parent->dc_forward_reply;
+    if (reply != NULL)
+        refcount_acquire(&reply->dr_refs);
+    mtx_unlock(&source->d_lock);
+    if (reply == NULL)
+        reply = door_forward_reply_alloc();
+    child = door_call_alloc_fixed();
+    refcount_init(&child->dc_refs, 1);
+    child->dc_forward_reply = reply;
+    child->dc_forward_depth = parent->dc_forward_depth + 1;
+    child->dc_state = DOOR_CALL_PENDING;
+    child->dc_type = DOOR_CALL_RPC;
+    child->dc_oneway = child->dc_async = true;
+    child->dc_cred = parent->dc_cred != NULL ? crhold(parent->dc_cred) : NULL;
+    child->dc_pid = parent->dc_pid;
+    TASK_INIT(&child->dc_async_task, 0, door_async_task, child);
+    error = child->dc_cred == NULL ? ENOTSUP : 0;
+    if (error != 0)
+        goto out;
+    size = (size_t)arg->dif_request_size;
+    if (size != 0) {
+        child->dc_request.dx_buffer = malloc(size, M_DOORFS, M_WAITOK);
+        child->dc_request.dx_size = size;
+        child->dc_request.dx_mode = DOOR_XFER_BUFFER;
+        child->dc_request.dx_buffer_owned = true;
+        error = copyin((const void *)(uintptr_t)arg->dif_request_ptr,
+            child->dc_request.dx_buffer, size);
+        if (error != 0)
+            goto out;
+    }
+    error = door_forward_resources_capture(td, vector->difr_resources_ptr,
+        vector->difr_count, &child->dc_request_fds);
+    if (error != 0)
+        goto out;
+    for (uint32_t i = 0; i < ool_count; i++)
+        door_fd_bundle_prepend_ool(&child->dc_request_fds);
+    atomic_store_rel_int(&child->dc_request_ready, 0);
+    first = (uintptr_t)source < (uintptr_t)target ? source : target;
+    second = first == source ? target : source;
+    mtx_lock(&first->d_lock);
+    mtx_lock_flags(&second->d_lock, MTX_DUPOK);
+    mtx_lock(&reply->dr_lock);
+    if (reply->dr_done || ds->ds_call != parent ||
+        parent->dc_state != DOOR_CALL_ACTIVE)
+        error = ECANCELED;
+    else if (reply->dr_ool_busy)
+        error = EBUSY;
+    else if (source->d_revoked || source->d_orphaning ||
+        target->d_revoked || target->d_orphaning)
+        error = EBADF;
+    else if ((source->d_attributes & DOOR_ALLOW_FORWARD) == 0 ||
+        (target->d_attributes & DOOR_ALLOW_FORWARD) == 0)
+        error = EPERM;
+    else if (parent->dc_type != DOOR_CALL_RPC || parent->dc_forward_detached ||
+        atomic_load_acq_int(&parent->dc_request_ready) == 0 ||
+        (parent->dc_oneway && (!parent->dc_async || !parent->dc_server_delivered)) ||
+        (parent->dc_async && parent->dc_forward_reply == NULL &&
+        (!parent->dc_async_reserved || parent->dc_async_target == NULL)) ||
+        parent->dc_shm_region != NULL || target->d_completion_manual ||
+        (target->d_attributes & DOOR_ONEWAY) != 0)
+        error = ENOTSUP;
+    else if (child->dc_forward_depth > DOOR_FORWARD_MAX_DEPTH)
+        error = ELOOP;
+    else if (target->d_pending_count + target->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+        error = EAGAIN;
+    else
+        error = door_request_limits_locked(target, child, size,
+            child->dc_request_fds.df_count);
+    if (error == 0) {
+        do {
+            child->dc_id = target->d_next_call_id++;
+            if (target->d_next_call_id == 0)
+                target->d_next_call_id = 1;
+        } while (door_call_check_id_locked(target, child->dc_id) != 0);
+        door_call_id_insert_locked(target, child);
+        target->d_async_reserved++;
+        reply->dr_ool_busy = true;
+        if (parent->dc_forward_reply == NULL)
+            door_forward_reply_policy_locked(source, parent, reply);
+    }
+    mtx_unlock(&reply->dr_lock);
+    mtx_unlock(&second->d_lock);
+    mtx_unlock(&first->d_lock);
+    if (error != 0)
+        goto out;
+    if (sources != NULL)
+        error = door_ool_consumev_files(td, sources->ranges, sources->count, child->dc_request_fds.df_files);
+    else
+        error = door_ool_consume_file(td, extended->difo_source, extended->difo_size,
+            &child->dc_request_fds.df_files[0]);
+    if (error != 0) {
+        mtx_lock(&target->d_lock);
+        target->d_async_reserved--;
+        door_call_id_remove_locked(target, child);
+        door_send_possible_notify_locked(target);
+        mtx_unlock(&target->d_lock);
+        mtx_lock(&reply->dr_lock);
+        reply->dr_ool_busy = false;
+        mtx_unlock(&reply->dr_lock);
+        goto out;
+    }
+    /* Success is final even if fdclose recursively revokes either service. */
+    door_fd_bundle_move_sources(td, NULL, NULL, &child->dc_request_fds);
+    for (uint32_t n = 0; n < child->dc_request_fds.df_count; n++)
+        child->dc_request_fds.df_flags[n] &= ~DOOR_DESC_F_MOVE;
+    atomic_store_rel_int(&child->dc_request_ready, 1);
+    door_async_batch_init(&batch);
+    detached = false;
+    mtx_lock(&first->d_lock);
+    mtx_lock_flags(&second->d_lock, MTX_DUPOK);
+    mtx_lock(&reply->dr_lock);
+    target->d_async_reserved--;
+    door_call_id_remove_locked(target, child);
+    reply->dr_ool_busy = false;
+    transfer = ds->ds_call == parent && parent->dc_state == DOOR_CALL_ACTIVE &&
+        !reply->dr_done && !source->d_revoked && !source->d_orphaning &&
+        !target->d_revoked && !target->d_orphaning;
+    if (transfer) {
+        door_forward_detach_locked(source, ds, parent, reply);
+        detached = true;
+    }
+    mtx_unlock(&reply->dr_lock);
+    if (transfer) {
+        mtx_unlock(&source->d_lock);
+        door_call_hold(child);
+        next = door_call_dispatch_locked(target, child);
+        if (next != NULL)
+            door_server_wake_async_locked(next);
+        else {
+            mtx_lock(&reply->dr_lock);
+            door_forward_reply_retarget_locked(reply, NULL);
+            mtx_unlock(&reply->dr_lock);
+        }
+        door_send_possible_notify_locked(target);
+        mtx_unlock(&target->d_lock);
+    } else {
+        if (ds->ds_call == parent) {
+            if (parent->dc_state == DOOR_CALL_ACTIVE)
+                (void)door_cancel_call_locked(source, parent,
+                    target->d_revoked || source->d_revoked ? EBADF : ECANCELED, &batch);
+            if (parent->dc_state == DOOR_CALL_ACTIVE ||
+                parent->dc_state == DOOR_CALL_CANCELLED) {
+                TAILQ_REMOVE(&source->d_active, parent, dc_link);
+                door_call_id_remove_locked(source, parent);
+                source->d_active_count--;
+            }
+            ds->ds_call = NULL;
+            parent->dc_server_td = NULL;
+            door_server_set_waiting_locked(source, ds, false);
+            detached = true;
+        }
+        door_send_possible_notify_locked(target);
+        mtx_unlock(&second->d_lock);
+        mtx_unlock(&first->d_lock);
+    }
+    door_async_batch_flush(&batch);
+    if (detached)
+        door_call_drop(parent); /* former SERVER ownership */
+    error = 0;
+out:
+    door_call_drop(child); /* private snapshot/local pin */
+    door_call_drop(parent); /* pin across allocation/VM/commit */
+    door_drop(source);
+    return (error);
+}
+
+int
+door_forward_ool_consume_bound(struct door *target, struct thread *td,
+    const struct door_ioc_forward_ool *arg)
+{
+    return (door_forward_ool_consume_impl(target, td, arg, NULL));
+}
+
+int
+door_forward_ool_consumev_bound(struct door *target, struct thread *td,
+    const struct door_ioc_forward_oolv *arg, const struct door_ool_batch *sources)
+{
+    struct door_ioc_forward_ool legacy = { .difo_forward = arg->difov_forward };
+
+    return (door_forward_ool_consume_impl(target, td, &legacy, sources));
+}
+
+/* A passable file owns one shared, one-shot completion capability. dup/fork and
+ * descriptor COPY create aliases, not additional successful reply rights. */
+struct door_reply_cap {
+	struct door_forward_reply *reply;
+	struct door *source_pin;
+	bool armed; /* protected by reply->dr_lock */
+};
+
+static const struct fileops door_reply_cap_fileops;
+
+/* The file reference pins its immutable anchors. Distinct source_pin may
+ * retain the exporting relay as well as the original service/completion. */
+uint32_t
+door_reply_cap_targets(const struct file *fp, struct door **targets)
+{
+    const struct door_reply_cap *cap;
+    uint32_t count = 0;
+
+    if (fp == NULL || fp->f_ops != &door_reply_cap_fileops)
+        return (0);
+    cap = fp->f_data;
+    if (cap->source_pin != NULL)
+        targets[count++] = cap->source_pin;
+    if (cap->reply->dr_resource_source != NULL)
+        targets[count++] = cap->reply->dr_resource_source;
+    if (cap->reply->dr_resource_target != NULL)
+        targets[count++] = cap->reply->dr_resource_target;
+    return (count); /* Guard deduplicates equal endpoint identities. */
+}
+
+/* No endpoint lock may be held here. Validation failure preserves the right. */
+static int
+door_reply_cap_publish(struct door_reply_cap *cap, int status, uint8_t **storage,
+    size_t size)
+{
+	struct door_async_batch batch;
+	struct door_forward_reply *reply;
+	struct door_call *origin;
+	uint8_t *data;
+	int error;
+
+	reply = cap->reply;
+	origin = NULL;
+	data = NULL;
+	mtx_lock(&reply->dr_lock);
+	if (!cap->armed)
+		error = EAGAIN;
+	else if (reply->dr_done)
+		error = EALREADY;
+	else if (reply->dr_ool_busy)
+		error = EBUSY;
+	else if (status == 0 && (size < reply->dr_min || size > reply->dr_max))
+		error = EMSGSIZE;
+	else {
+		error = 0;
+		reply->dr_done = true;
+		reply->dr_error = status;
+		origin = reply->dr_async_origin;
+		reply->dr_async_origin = NULL;
+		if (status == 0) {
+			data = *storage;
+			*storage = NULL;
+			if (origin == NULL) {
+				reply->dr_data = data;
+				reply->dr_size = size;
+			}
+		}
+		(void)door_forward_reply_wake_locked(reply, false);
+	}
+	mtx_unlock(&reply->dr_lock);
+	door_reply_watch_finish(reply);
+	if (origin != NULL) {
+		door_async_batch_init(&batch);
+		mtx_lock(&reply->dr_async_source->d_lock);
+		door_forward_async_complete_locked(reply->dr_async_source, origin,
+		    status, data, status == 0 ? size : 0, &batch);
+		mtx_unlock(&reply->dr_async_source->d_lock);
+		door_async_batch_flush(&batch);
+	}
+	return (error);
+}
+
+static int
+door_reply_cap_close(struct file *fp, struct thread *td __unused)
+{
+	struct door_reply_cap *cap;
+	uint8_t *data;
+
+	cap = fp->f_data;
+	fp->f_data = NULL;
+	data = NULL;
+	(void)door_reply_cap_publish(cap, ECONNRESET, &data, 0);
+	door_forward_reply_drop(cap->reply);
+	door_drop(cap->source_pin);
+	free(cap, M_DOORFS);
+	return (0);
+}
+
+static int
+door_reply_cap_stat(struct file *fp, struct stat *sb,
+    struct ucred *cred __unused)
+{
+	bzero(sb, sizeof(*sb));
+	sb->st_mode = S_IFCHR | 0600;
+	sb->st_uid = fp->f_cred->cr_uid;
+	sb->st_gid = fp->f_cred->cr_gid;
+	return (0);
+}
+
+static int
+door_reply_cap_fill_kinfo(struct file *fp __unused, struct kinfo_file *kif,
+    struct filedesc *fdp __unused)
+{
+	kif->kf_type = KF_TYPE_DOOR;
+	strlcpy(kif->kf_path, "door-reply:[one-shot]", sizeof(kif->kf_path));
+	return (0);
+}
+
+
+static void
+door_reply_cap_detach(struct knote *kn)
+{
+    struct door_forward_reply *reply = kn->kn_hook;
+    knlist_remove(&reply->dr_knlist, kn, 0);
+    door_forward_reply_drop(reply);
+}
+static int
+door_reply_cap_ready(struct knote *kn, long hint __unused)
+{
+    struct door_forward_reply *reply = kn->kn_hook;
+    mtx_assert(&reply->dr_lock, MA_OWNED);
+    kn->kn_data = reply->dr_done && !reply->dr_publishing;
+    if (kn->kn_data != 0 && reply->dr_receiver_lost)
+        kn->kn_flags |= EV_EOF;
+    return (kn->kn_data != 0);
+}
+static struct filterops door_reply_filter = {
+    .f_isfd = 1,
+    .f_detach = door_reply_cap_detach,
+    .f_event = door_reply_cap_ready,
+};
+static int
+door_reply_cap_kqfilter(struct file *fp, struct knote *kn)
+{
+    struct door_reply_cap *cap = fp->f_data;
+    struct door_forward_reply *reply = cap->reply;
+    if (kn->kn_filter != EVFILT_READ)
+        return (EINVAL);
+    mtx_lock(&reply->dr_lock);
+    if (!cap->armed) {
+        mtx_unlock(&reply->dr_lock);
+        return (EAGAIN);
+    }
+    mtx_unlock(&reply->dr_lock);
+    door_reply_watch_register(reply);
+    mtx_lock(&reply->dr_lock);
+    refcount_acquire(&reply->dr_refs);
+    kn->kn_hook = reply;
+    kn->kn_fop = &door_reply_filter;
+    knlist_add(&reply->dr_knlist, kn, 1);
+    mtx_unlock(&reply->dr_lock);
+    return (0);
+}
+static int
+door_reply_cap_poll(struct file *fp, int events,
+    struct ucred *cred __unused, struct thread *td)
+{
+    struct door_reply_cap *cap = fp->f_data;
+    struct door_forward_reply *reply = cap->reply;
+    int ready;
+    mtx_lock(&reply->dr_lock);
+    if (!cap->armed) {
+        mtx_unlock(&reply->dr_lock);
+        return (POLLERR);
+    }
+    mtx_unlock(&reply->dr_lock);
+    door_reply_watch_register(reply);
+    mtx_lock(&reply->dr_lock);
+    ready = reply->dr_done && !reply->dr_publishing ?
+        events & (POLLIN | POLLRDNORM) : 0;
+    if (reply->dr_done && !reply->dr_publishing && reply->dr_receiver_lost)
+        ready |= POLLHUP;
+    if (ready == 0)
+        selrecord(td, &reply->dr_sel);
+    mtx_unlock(&reply->dr_lock);
+    return (ready);
+}
+/* Distinct fileops: door_file_is_door() rejects this as a service endpoint. */
+static const struct fileops door_reply_cap_fileops = {
+	.fo_read = invfo_rdwr,
+	.fo_write = invfo_rdwr,
+	.fo_truncate = invfo_truncate,
+	.fo_ioctl = invfo_ioctl,
+	.fo_poll = door_reply_cap_poll,
+	.fo_kqfilter = door_reply_cap_kqfilter,
+	.fo_stat = door_reply_cap_stat,
+	.fo_close = door_reply_cap_close,
+	.fo_chmod = invfo_chmod,
+	.fo_chown = invfo_chown,
+	.fo_sendfile = invfo_sendfile,
+	.fo_fill_kinfo = door_reply_cap_fill_kinfo,
+	.fo_flags = DFLAG_PASSABLE,
+};
+
+int
+door_reply_export_bound(struct thread *td,
+    const struct door_ioc_reply_export *arg, int *fdp)
+{
+	struct door_server_binding *ds;
+	struct door_forward_reply *reply;
+	struct door_reply_cap *cap;
+	struct door_call *parent;
+	struct door *source;
+	struct file *fp;
+	int error, fd;
+
+	if (arg->dire_version != DOOR_ABI_VERSION || arg->dire_flags != 0 ||
+	    arg->dire_call_id == 0)
+		return (EINVAL);
+	ds = td->td_door_server;
+	if (ds == NULL || ds->ds_td != td || !ds->ds_linked ||
+	    !ds->ds_door_ref || ds->ds_door == NULL)
+		return (EPERM);
+
+	source = ds->ds_door;
+	mtx_lock(&source->d_lock);
+	parent = ds->ds_call;
+	if (parent == NULL || parent->dc_id != arg->dire_call_id ||
+	    parent->dc_state != DOOR_CALL_ACTIVE) {
+		mtx_unlock(&source->d_lock);
+		return (ECANCELED);
+	}
+	door_call_hold(parent);
+	door_hold(source);
+	reply = parent->dc_forward_reply;
+	if (reply != NULL)
+		refcount_acquire(&reply->dr_refs);
+	mtx_unlock(&source->d_lock);
+	if (reply == NULL)
+		reply = door_forward_reply_alloc();
+
+	mtx_lock(&reply->dr_lock);
+	door_reply_resource_bind_locked(reply, source, parent);
+	mtx_unlock(&reply->dr_lock);
+	cap = malloc(sizeof(*cap), M_DOORFS, M_WAITOK | M_ZERO);
+	cap->reply = reply;
+	cap->source_pin = source; /* transferred to the file even on rollback */
+	error = falloc_noinstall(td, &fp);
+	if (error != 0) {
+		door_forward_reply_drop(reply);
+		door_drop(source);
+		free(cap, M_DOORFS);
+		goto out;
+	}
+	finit(fp, FWRITE, DTYPE_DOOR, cap, &door_reply_cap_fileops);
+	/* Install before detaching: EMFILE must preserve the live callback.
+	 * Until commit, aliases can only observe EAGAIN; our fp reference stops
+	 * last-close from running before validation and ownership transfer. */
+	error = finstall(td, fp, &fd, O_CLOEXEC, NULL);
+	if (error != 0) {
+		fdrop(fp, td);
+		goto out;
+	}
+
+	mtx_lock(&source->d_lock);
+	mtx_lock(&reply->dr_lock);
+	if (reply->dr_done || ds->ds_call != parent ||
+	    parent->dc_state != DOOR_CALL_ACTIVE)
+		error = ECANCELED;
+	else if (source->d_revoked || source->d_orphaning)
+		error = EBADF;
+	else if ((source->d_attributes & DOOR_ALLOW_DEFER) == 0)
+		error = EPERM;
+	else if (parent->dc_type != DOOR_CALL_RPC ||
+	    (parent->dc_oneway && !parent->dc_async) ||
+	    (parent->dc_async && parent->dc_forward_reply == NULL &&
+	    (!parent->dc_async_reserved || parent->dc_async_target == NULL)) ||
+	    parent->dc_shm_region != NULL || parent->dc_early_dispatch ||
+	    parent->dc_request_fds.df_count != 0)
+		error = ENOTSUP;
+	else {
+		error = 0;
+		if (parent->dc_forward_reply == NULL) {
+			refcount_acquire(&reply->dr_refs);
+			parent->dc_forward_reply = reply;
+			parent->dc_forward_detached = true;
+			if (parent->dc_async) {
+				door_call_hold(parent);
+				reply->dr_async_origin = parent;
+				reply->dr_async_source = source;
+				door_hold(source);
+			} else {
+				reply->dr_client = parent->dc_client_td;
+				reply->dr_peer = parent->dc_server_td;
+				reply->dr_wchan = &parent->dc_cv;
+				reply->dr_legacy_cv = &parent->dc_cv;
+			}
+			reply->dr_accept_desc = (source->d_attributes & DOOR_REFUSE_DESC) == 0 &&
+			    (!parent->dc_async || parent->dc_async_reply_desc);
+			reply->dr_desc_max = source->d_desc_max;
+			reply->dr_min = source->d_data_min;
+			reply->dr_max = MIN(source->d_data_max, DOOR_FORWARD_DATA_MAX);
+		} else {
+			TAILQ_REMOVE(&source->d_active, parent, dc_link);
+			door_call_id_remove_locked(source, parent);
+			source->d_active_count--;
+			parent->dc_state = DOOR_CALL_DONE;
+		}
+		door_forward_reply_retarget_locked(reply, NULL);
+		parent->dc_server_delivered = true;
+		parent->dc_server_td = NULL;
+		ds->ds_call = NULL;
+		door_server_set_waiting_locked(source, ds, false);
+		cap->armed = true;
+	}
+	mtx_unlock(&reply->dr_lock);
+	mtx_unlock(&source->d_lock);
+	if (error == 0) {
+		door_call_drop(parent); /* old server ownership */
+		*fdp = fd;
+	} else {
+		fdclose(td, fp, fd);
+	}
+	fdrop(fp, td);
+out:
+	door_call_drop(parent); /* pin across allocation and installation */
+	return (error);
+}
+
+int
+door_reply_send_fd(struct thread *td, int fd,
+    const struct door_ioc_reply_send *arg)
+{
+	cap_rights_t rights;
+	struct door_reply_cap *cap;
+	struct file *fp;
+	uint8_t *data;
+	size_t size;
+	int error;
+
+	if (arg->dirs_version != DOOR_ABI_VERSION || arg->dirs_flags != 0 ||
+	    arg->dirs_reserved != 0 || arg->dirs_status < 0 ||
+	    (arg->dirs_status != 0 && arg->dirs_size != 0))
+		return (EINVAL);
+	if (arg->dirs_size > DOOR_FORWARD_DATA_MAX)
+		return (EMSGSIZE);
+	if (arg->dirs_size != 0 && arg->dirs_ptr == 0)
+		return (EFAULT);
+	error = fget(td, fd, cap_rights_init_one(&rights, CAP_WRITE), &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_ops != &door_reply_cap_fileops) {
+		fdrop(fp, td);
+		return (EINVAL);
+	}
+	cap = fp->f_data;
+	size = (size_t)arg->dirs_size;
+	data = NULL;
+	if (size != 0) {
+		data = malloc(size, M_DOORFS, M_WAITOK);
+		error = copyin((const void *)(uintptr_t)arg->dirs_ptr, data, size);
+	} else {
+		error = 0;
+	}
+	if (error == 0)
+		error = door_reply_cap_publish(cap, arg->dirs_status, &data, size);
+	if (data != NULL)
+		free(data, M_DOORFS);
+	fdrop(fp, td);
+	return (error);
+}
+
+/* Descriptor reply admission never waits for receiver execution. Capture may
+ * fail without consuming the right. Once dr_done wins, MOVE is irrevocable;
+ * dr_publishing prevents sync clients observing FDs before source close. */
+/* Shared descriptor publication for detached reply FDs and native-forward
+ * RETURN. Caller retains inputs on failure; success consumes the captured
+ * bundle/data. MOVE closes in the sender thread before receiver visibility. */
+static void
+door_reply_finish_fds(struct door_forward_reply *reply, struct thread *td,
+    struct door_call *origin, int status, uint8_t **datap, size_t size,
+    struct door_fd_bundle *fdsp, bool move_committed)
+{
+    struct door_async_batch batch;
+    struct door *source = reply->dr_async_source;
+    struct door_fd_bundle fds = *fdsp;
+    uint8_t *data = *datap;
+
+    door_reply_watch_finish(reply);
+    /* No endpoint/reply locks across close: close may recursively revoke. */
+    if (!move_committed)
+        door_fd_bundle_move_sources(td, NULL, NULL, &fds);
+    if (origin != NULL) {
+        door_async_batch_init(&batch);
+        mtx_lock(&source->d_lock);
+        if (fds.df_count != 0) {
+            origin->dc_reply_fds = fds;
+            door_gc_bundle_publish(origin->dc_reply_fds.df_gc);
+            bzero(&fds, sizeof(fds));
+            origin->dc_reply_admitted = true;
+            origin->dc_reply_move_done = true;
+            origin->dc_async_source = source;
+            door_hold(origin->dc_async_source);
+        }
+        /* Complete removes the active ID, then its task owns a reference. */
+        door_call_hold(origin);
+        door_forward_async_complete_locked(source, origin,
+            status, data, size, &batch);
+        data = NULL;
+        if (origin->dc_reply_admitted) {
+            TAILQ_INSERT_TAIL(&source->d_async_replies, origin,
+                dc_async_reply_link);
+            door_call_id_insert_locked(source, origin);
+        }
+        mtx_unlock(&source->d_lock);
+        mtx_lock(&reply->dr_lock);
+        reply->dr_publishing = false;
+        (void)door_forward_reply_wake_locked(reply, false);
+        mtx_unlock(&reply->dr_lock);
+        door_async_batch_flush(&batch);
+        door_call_drop(origin);
+    } else {
+        mtx_lock(&reply->dr_lock);
+        reply->dr_data = data;
+        reply->dr_size = size;
+        reply->dr_fds = fds;
+        data = NULL;
+        bzero(&fds, sizeof(fds));
+        reply->dr_publishing = false;
+        (void)door_forward_reply_wake_locked(reply, false);
+        mtx_unlock(&reply->dr_lock);
+    }
+    *datap = data;
+    *fdsp = fds;
+}
+
+static int
+door_reply_publish_fds(struct door_forward_reply *reply, struct thread *td,
+    struct door_reply_cap *cap, int status, uint8_t **datap, size_t size,
+    struct door_fd_bundle *fdsp)
+{
+    struct door_call *origin = NULL;
+    struct door_fd_bundle fds = *fdsp;
+    uint8_t *data = *datap;
+    int error = 0;
+
+    mtx_lock(&reply->dr_lock);
+    if (cap != NULL && !cap->armed)
+        error = EAGAIN;
+    else if (reply->dr_done)
+        error = EALREADY;
+    else if (reply->dr_ool_busy)
+        error = EBUSY;
+    else if (fds.df_count != 0 && !reply->dr_accept_desc)
+        error = ENOTSUP;
+    else if (fds.df_count > reply->dr_desc_max ||
+        (status == 0 && (size < reply->dr_min || size > reply->dr_max)))
+        error = EMSGSIZE;
+    else
+        error = door_reply_resource_guard_locked(reply, &fds, NULL);
+    if (error == 0) {
+        reply->dr_done = true;
+        reply->dr_publishing = true;
+        reply->dr_error = status;
+        origin = reply->dr_async_origin;
+        reply->dr_async_origin = NULL;
+    }
+    mtx_unlock(&reply->dr_lock);
+    if (error != 0)
+        goto out;
+
+    door_reply_finish_fds(reply, td, origin, status, &data, size, &fds, false);
+out:
+    *datap = data;
+    *fdsp = fds;
+    return (error);
+}
+
+int
+door_reply_send_desc_fd(struct thread *td, int fd,
+    const struct door_ioc_reply_send_desc *arg)
+{
+    const struct door_ioc_reply_send *send;
+    struct door_forward_reply *reply;
+    struct door_reply_cap *cap;
+    struct door_fd_bundle fds;
+    struct file *fp;
+    cap_rights_t rights;
+    uint8_t *data;
+    size_t size;
+    int error;
+
+    send = &arg->dirsd_reply;
+    if (send->dirs_version != DOOR_ABI_VERSION || send->dirs_flags != 0 ||
+        send->dirs_reserved != 0 || arg->dirsd_reserved != 0 ||
+        send->dirs_status < 0 ||
+        (send->dirs_status != 0 && (send->dirs_size != 0 || arg->dirsd_count != 0)))
+        return (EINVAL);
+    if (arg->dirsd_count > DOOR_MAX_DESC)
+        return (E2BIG);
+    if (send->dirs_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    if (send->dirs_size != 0 && send->dirs_ptr == 0)
+        return (EFAULT);
+    error = fget(td, fd, cap_rights_init_one(&rights, CAP_WRITE), &fp);
+    if (error != 0)
+        return (error);
+    if (fp->f_ops != &door_reply_cap_fileops) {
+        fdrop(fp, td);
+        return (EINVAL);
+    }
+    cap = fp->f_data;
+    reply = cap->reply;
+    bzero(&fds, sizeof(fds));
+    data = NULL;
+    size = (size_t)send->dirs_size;
+    error = door_fd_bundle_capture(td, arg->dirsd_desc_ptr, arg->dirsd_count,
+        -1, &fds);
+    if (error == 0 && size != 0) {
+        data = malloc(size, M_DOORFS, M_WAITOK);
+        error = copyin((const void *)(uintptr_t)send->dirs_ptr, data, size);
+    }
+    if (error != 0)
+        goto out;
+    error = door_reply_publish_fds(reply, td, cap, send->dirs_status,
+        &data, size, &fds);
+out:
+    door_fd_bundle_drop(&fds, td);
+    if (data != NULL)
+        free(data, M_DOORFS);
+    fdrop(fp, td);
+    return (error);
+}
+
+static void door_fd_bundle_prepend_ool(struct door_fd_bundle *);
+
+/* MAKE source endpoint locks precede dr_lock, as in native forwarding.
+ * No parent endpoint liveness check: a detached reply survives service revoke. */
+int
+door_reply_cap_array_fd(struct thread *td, int fd,
+    const struct door_ioc_reply_cap_array *arg)
+{
+    struct door_cap_array_txn *txn = NULL;
+    struct door_forward_reply *reply;
+    struct door_reply_cap *cap;
+    struct door_call *origin = NULL;
+    struct door_fd_bundle fds;
+    struct file *fp;
+    cap_rights_t rights;
+    uint8_t *data = NULL;
+    size_t size;
+    int error;
+
+    if (arg->dirca_version != DOOR_ABI_VERSION || arg->dirca_flags != 0 ||
+        arg->dirca_reserved != 0 || (arg->dirca_count == 0) != (arg->dirca_entries == 0) ||
+        (arg->dirca_size != 0 && arg->dirca_data == 0))
+        return (EINVAL);
+    if (arg->dirca_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    if (arg->dirca_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    error = fget(td, fd, cap_rights_init_one(&rights, CAP_WRITE), &fp);
+    if (error != 0)
+        return (error);
+    if (fp->f_ops != &door_reply_cap_fileops) {
+        fdrop(fp, td);
+        return (EINVAL);
+    }
+    cap = fp->f_data;
+    reply = cap->reply;
+    bzero(&fds, sizeof(fds));
+    mtx_lock(&reply->dr_lock);
+    error = cap->armed ? 0 : EAGAIN;
+    mtx_unlock(&reply->dr_lock);
+    if (error != 0)
+        goto out;
+    door_reply_watch_register(reply);
+    size = (size_t)arg->dirca_size;
+    if (size != 0) {
+        data = malloc(size, M_DOORFS, M_WAITOK);
+        error = copyin((const void *)(uintptr_t)arg->dirca_data, data, size);
+        if (error != 0)
+            goto out;
+    }
+    error = door_cap_array_prepare(td, arg->dirca_entries, arg->dirca_count, NULL, &txn);
+    if (error != 0)
+        goto out;
+    door_fd_bundle_prepend_ool(&fds);
+    fds.df_files[0] = door_cap_array_txn_file(txn);
+    error = door_cap_array_txn_lock(td, txn);
+    if (error != 0)
+        goto out;
+    mtx_lock(&reply->dr_lock);
+    if (!cap->armed)
+        error = EAGAIN;
+    else if (reply->dr_done)
+        error = EALREADY;
+    else if (reply->dr_ool_busy)
+        error = EBUSY;
+    else if (!reply->dr_accept_desc)
+        error = ENOTSUP;
+    else if (reply->dr_desc_max == 0 || size < reply->dr_min || size > reply->dr_max)
+        error = EMSGSIZE;
+    else
+        error = door_reply_resource_guard_locked(reply, &fds, txn);
+    if (error == 0) {
+        door_cap_array_commit_locked(txn);
+        reply->dr_done = true;
+        reply->dr_publishing = true;
+        reply->dr_error = 0;
+        origin = reply->dr_async_origin;
+        reply->dr_async_origin = NULL;
+    }
+    mtx_unlock(&reply->dr_lock);
+    door_cap_array_txn_unlock(txn);
+    if (error != 0)
+        goto out;
+    /* No failure after joint acceptance; publishing hides all sources' closes. */
+    door_cap_array_finish(td, txn);
+    door_reply_finish_fds(reply, td, origin, 0, &data, size, &fds, true);
+out:
+    door_fd_bundle_drop(&fds, td);
+    free(data, M_DOORFS);
+    door_cap_array_txn_drop(td, txn);
+    fdrop(fp, td);
+    return (error);
+}
+
+/* Reservation excludes competing publishers, not receiver cancellation. A
+ * cancellation after acceptance may discard a successfully consumed reply,
+ * but cannot turn it into an error that would falsely promise source ownership. */
+static int
+door_reply_publish_ool(struct door_forward_reply *reply, struct thread *td,
+    struct door_reply_cap *cap, uint8_t **datap, size_t size,
+    struct door_fd_bundle *fds, uint64_t source, uint64_t source_size,
+    const struct door_ool_batch *batch)
+{
+    struct door_call *origin;
+    int error;
+
+    mtx_lock(&reply->dr_lock);
+    if (!cap->armed) {
+        mtx_unlock(&reply->dr_lock);
+        return (EAGAIN);
+    }
+    mtx_unlock(&reply->dr_lock);
+    door_reply_watch_register(reply);
+    mtx_lock(&reply->dr_lock);
+    if (!cap->armed)
+        error = EAGAIN;
+    else if (reply->dr_done)
+        error = EALREADY;
+    else if (reply->dr_ool_busy)
+        error = EBUSY;
+    else if (!reply->dr_accept_desc && fds->df_count != 0)
+        error = ENOTSUP;
+    else if (fds->df_count > reply->dr_desc_max ||
+        size < reply->dr_min || size > reply->dr_max)
+        error = EMSGSIZE;
+    else
+        error = door_reply_resource_guard_locked(reply, fds, NULL);
+    if (error == 0)
+        reply->dr_ool_busy = true;
+    mtx_unlock(&reply->dr_lock);
+    if (error != 0)
+        return (error);
+
+    if (batch != NULL)
+        error = door_ool_consumev_files(td, batch->ranges, batch->count, fds->df_files);
+    else
+        error = door_ool_consume_file(td, source, source_size, &fds->df_files[0]);
+    if (error != 0) {
+        mtx_lock(&reply->dr_lock);
+        reply->dr_ool_busy = false;
+        mtx_unlock(&reply->dr_lock);
+        door_reply_watch_finish(reply);
+        return (error);
+    }
+    /* No reply or endpoint lock across source closes. After consume, success
+     * is final even if cancellation or target loss already won the reply. */
+    door_fd_bundle_move_sources(td, NULL, NULL, fds);
+    for (uint32_t n = 0; n < fds->df_count; n++)
+        fds->df_flags[n] &= ~DOOR_DESC_F_MOVE;
+    mtx_lock(&reply->dr_lock);
+    reply->dr_ool_busy = false;
+    if (reply->dr_done) {
+        mtx_unlock(&reply->dr_lock);
+        door_reply_watch_finish(reply);
+        return (0); /* Caller discards its now-consumed local bundle. */
+    }
+    reply->dr_done = true;
+    reply->dr_publishing = true;
+    reply->dr_error = 0;
+    origin = reply->dr_async_origin;
+    reply->dr_async_origin = NULL;
+    mtx_unlock(&reply->dr_lock);
+    door_reply_finish_fds(reply, td, origin, 0, datap, size, fds, true);
+    return (0);
+}
+
+static int
+door_reply_ool_consume_impl(struct thread *td, int fd,
+    const struct door_ioc_reply_ool *arg, const struct door_ool_batch *batch)
+{
+    const struct door_ioc_reply_send_desc *desc = &arg->diroo_reply;
+    const struct door_ioc_reply_send *send = &desc->dirsd_reply;
+    struct door_reply_cap *cap;
+    struct door_fd_bundle fds;
+    struct file *fp;
+    cap_rights_t rights;
+    uint8_t *data = NULL;
+    uint32_t ool_count = batch != NULL ? batch->count : 1;
+    int error;
+
+    if (send->dirs_version != DOOR_ABI_VERSION || send->dirs_flags != 0 ||
+        send->dirs_reserved != 0 || send->dirs_status != 0 ||
+        desc->dirsd_reserved != 0)
+        return (EINVAL);
+    if (ool_count > DOOR_OOL_CONSUMEV_MAX || desc->dirsd_count > DOOR_MAX_DESC - ool_count)
+        return (E2BIG);
+    if (send->dirs_size > DOOR_FORWARD_DATA_MAX || arg->diroo_size > DOOR_OOL_DATA_MAX)
+        return (EMSGSIZE);
+    error = fget(td, fd, cap_rights_init_one(&rights, CAP_WRITE), &fp);
+    if (error != 0)
+        return (error);
+    if (fp->f_ops != &door_reply_cap_fileops) {
+        fdrop(fp, td);
+        return (EINVAL);
+    }
+    cap = fp->f_data;
+    bzero(&fds, sizeof(fds));
+    error = door_fd_bundle_capture(td, desc->dirsd_desc_ptr, desc->dirsd_count,
+        -1, &fds);
+    if (error == 0 && send->dirs_size != 0) {
+        data = malloc(send->dirs_size, M_DOORFS, M_WAITOK);
+        error = copyin((const void *)(uintptr_t)send->dirs_ptr, data, send->dirs_size);
+    }
+    if (error == 0) {
+        for (uint32_t i = 0; i < ool_count; i++)
+            door_fd_bundle_prepend_ool(&fds);
+        error = door_reply_publish_ool(cap->reply, td, cap, &data, send->dirs_size,
+            &fds, arg->diroo_source, arg->diroo_size, batch);
+    }
+    door_fd_bundle_drop(&fds, td);
+    free(data, M_DOORFS);
+    fdrop(fp, td);
+    return (error);
+}
+
+int
+door_reply_ool_consume_fd(struct thread *td, int fd,
+    const struct door_ioc_reply_ool *arg)
+{
+    return (door_reply_ool_consume_impl(td, fd, arg, NULL));
+}
+
+int
+door_reply_ool_consumev_fd(struct thread *td, int fd,
+    const struct door_ioc_reply_oolv *arg, const struct door_ool_batch *batch)
+{
+    struct door_ioc_reply_ool legacy = { .diroo_reply = arg->dirov_reply };
+
+    return (door_reply_ool_consume_impl(td, fd, &legacy, batch));
+}
+
+
+/* Acceptance-only bound RETURN. All ownership/state checks precede joint
+ * array/continuation commit; request buffers and binding survive every refusal. */
+int
+door_return_cap_array_bound(struct thread *td,
+    const struct door_ioc_return_cap_array *arg)
+{
+    const struct door_ioc_reply_cap_array *send = &arg->dirtca_reply;
+    struct door_cap_array_txn *txn = NULL;
+    struct door_server_binding *ds;
+    struct door_forward_reply *reply;
+    struct door_fd_bundle fds;
+    struct door_call *call, *origin = NULL;
+    struct door *source;
+    uint8_t *data = NULL;
+    bool root;
+    size_t size;
+    int error;
+
+    if (send->dirca_version != DOOR_ABI_VERSION || send->dirca_flags != 0 ||
+        send->dirca_reserved != 0 || arg->dirtca_call_id == 0 ||
+        (send->dirca_count == 0) != (send->dirca_entries == 0) ||
+        (send->dirca_size != 0 && send->dirca_data == 0))
+        return (EINVAL);
+    if (send->dirca_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    if (send->dirca_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    ds = td->td_door_server;
+    if (ds == NULL || ds->ds_td != td || !ds->ds_linked ||
+        !ds->ds_door_ref || ds->ds_door == NULL)
+        return (EPERM);
+    source = ds->ds_door;
+    mtx_lock(&source->d_lock);
+    call = ds->ds_call;
+    if (call == NULL || call->dc_id != arg->dirtca_call_id) {
+        mtx_unlock(&source->d_lock);
+        return (EINVAL);
+    }
+    door_call_hold(call);
+    reply = call->dc_forward_reply;
+    root = reply == NULL;
+    if (reply != NULL)
+        refcount_acquire(&reply->dr_refs);
+    mtx_unlock(&source->d_lock);
+    if (root)
+        reply = door_forward_reply_alloc();
+    mtx_lock(&reply->dr_lock);
+    door_reply_resource_bind_locked(reply, source, call);
+    mtx_unlock(&reply->dr_lock);
+    bzero(&fds, sizeof(fds));
+    size = (size_t)send->dirca_size;
+    if (size != 0) {
+        data = malloc(size, M_DOORFS, M_WAITOK);
+        error = copyin((const void *)(uintptr_t)send->dirca_data, data, size);
+        if (error != 0)
+            goto out;
+    }
+    if (root && call->dc_async && call->dc_async_target != NULL) {
+        mtx_lock(&call->dc_async_target->d_lock);
+        error = call->dc_async_target->d_revoked ? ECANCELED : 0;
+        mtx_unlock(&call->dc_async_target->d_lock);
+        if (error != 0)
+            goto out;
+    }
+    error = door_cap_array_prepare(td, send->dirca_entries, send->dirca_count,
+        source, &txn);
+    if (error != 0)
+        goto out;
+    if (root && call->dc_async && call->dc_async_target != NULL) {
+        /* The completion belongs to the original client, not the server. */
+        error = door_cap_array_txn_add_endpoint(txn, call->dc_async_target);
+        if (error != 0)
+            goto out;
+    }
+    door_fd_bundle_prepend_ool(&fds);
+    fds.df_files[0] = door_cap_array_txn_file(txn);
+    error = door_cap_array_txn_lock(td, txn);
+    if (error != 0)
+        goto out;
+    mtx_lock(&reply->dr_lock);
+    if (ds->ds_call != call || call->dc_state != DOOR_CALL_ACTIVE || reply->dr_done)
+        error = ECANCELED;
+    else if (call->dc_type != DOOR_CALL_RPC ||
+        atomic_load_acq_int(&call->dc_request_ready) == 0 ||
+        (call->dc_oneway && (!call->dc_async || !call->dc_server_delivered)) ||
+        call->dc_forward_detached || call->dc_shm_region != NULL ||
+        (root && call->dc_async && (!call->dc_async_reply_desc ||
+        !call->dc_async_reserved || call->dc_async_target == NULL)))
+        error = ENOTSUP;
+    else if (reply->dr_ool_busy)
+        error = EBUSY;
+    else
+        error = door_check_limits_locked(source, size, 1);
+    if (error == 0 && root) {
+        reply->dr_accept_desc = (source->d_attributes & DOOR_REFUSE_DESC) == 0;
+        reply->dr_desc_max = source->d_desc_max;
+        reply->dr_min = source->d_data_min;
+        reply->dr_max = MIN(source->d_data_max, DOOR_FORWARD_DATA_MAX);
+    }
+    if (error == 0 && !reply->dr_accept_desc)
+        error = ENOTSUP;
+    if (error == 0 && (reply->dr_desc_max == 0 || size < reply->dr_min || size > reply->dr_max))
+        error = EMSGSIZE;
+    if (error == 0)
+        error = door_reply_resource_guard_locked(reply, &fds, txn);
+    if (error == 0) {
+        door_cap_array_commit_locked(txn);
+        if (root) {
+            refcount_acquire(&reply->dr_refs);
+            call->dc_forward_reply = reply;
+            call->dc_forward_detached = true;
+            if (call->dc_async) {
+                door_call_hold(call);
+                reply->dr_async_origin = call;
+                reply->dr_async_source = source;
+                door_hold(source);
+            } else {
+                reply->dr_client = call->dc_client_td;
+                reply->dr_peer = call->dc_server_td;
+                reply->dr_wchan = &call->dc_cv;
+                reply->dr_legacy_cv = &call->dc_cv;
+            }
+        } else {
+            TAILQ_REMOVE(&source->d_active, call, dc_link);
+            door_call_id_remove_locked(source, call);
+            source->d_active_count--;
+            call->dc_state = DOOR_CALL_DONE;
+        }
+        ds->ds_call = NULL;
+        call->dc_server_td = NULL;
+        door_server_set_waiting_locked(source, ds, false);
+        reply->dr_done = true;
+        reply->dr_publishing = true;
+        reply->dr_error = 0;
+        origin = reply->dr_async_origin;
+        reply->dr_async_origin = NULL;
+    }
+    mtx_unlock(&reply->dr_lock);
+    door_cap_array_txn_unlock(txn);
+    if (error != 0)
+        goto out;
+    /* Nothing fallible follows acceptance. Sources close without queue locks. */
+    door_cap_array_finish(td, txn);
+    door_reply_finish_fds(reply, td, origin, 0, &data, size, &fds, true);
+    door_call_drop(call); /* former SERVER ownership */
+out:
+    door_fd_bundle_drop(&fds, td);
+    free(data, M_DOORFS);
+    door_cap_array_txn_drop(td, txn);
+    door_forward_reply_drop(reply);
+    door_call_drop(call); /* local pin */
+    return (error);
+}
+
+/* Bound consume returns acceptance only, never the next request. Until VM
+ * commit the assignment is unchanged, so capture failures can retry RETURN.
+ * The current thread owns its binding; delivered calls retain SERVER through
+ * revoke/cancel. A local call pin also covers completion/receiver teardown. */
+static int
+door_return_ool_consume_impl(struct thread *td,
+    const struct door_ioc_return_ool *arg, const struct door_ool_batch *batch)
+{
+    const struct door_ioc_reply_ool *ool = &arg->dirt_reply;
+    const struct door_ioc_reply_send_desc *desc = &ool->diroo_reply;
+    const struct door_ioc_reply_send *send = &desc->dirsd_reply;
+    struct door_server_binding *ds;
+    struct door_forward_reply *reply;
+    struct door_fd_bundle fds;
+    struct door_call *call, *origin;
+    struct door *source;
+    uint8_t *data;
+    uint32_t ool_count = batch != NULL ? batch->count : 1;
+    bool root, publish, detached;
+    int error;
+
+    if (send->dirs_version != DOOR_ABI_VERSION || send->dirs_flags != 0 ||
+        send->dirs_reserved != 0 || send->dirs_status != 0 ||
+        desc->dirsd_reserved != 0 || arg->dirt_call_id == 0)
+        return (EINVAL);
+    if (ool_count > DOOR_OOL_CONSUMEV_MAX || desc->dirsd_count > DOOR_MAX_DESC - ool_count)
+        return (E2BIG);
+    if (send->dirs_size > DOOR_FORWARD_DATA_MAX || ool->diroo_size > DOOR_OOL_DATA_MAX)
+        return (EMSGSIZE);
+    ds = td->td_door_server;
+    if (ds == NULL || ds->ds_td != td || !ds->ds_linked ||
+        !ds->ds_door_ref || ds->ds_door == NULL)
+        return (EPERM);
+    source = ds->ds_door;
+    mtx_lock(&source->d_lock);
+    call = ds->ds_call;
+    if (call == NULL || call->dc_id != arg->dirt_call_id) {
+        mtx_unlock(&source->d_lock);
+        return (EINVAL);
+    }
+    door_call_hold(call);
+    reply = call->dc_forward_reply;
+    root = reply == NULL;
+    if (reply != NULL)
+        refcount_acquire(&reply->dr_refs);
+    mtx_unlock(&source->d_lock);
+    if (root)
+        reply = door_forward_reply_alloc();
+    mtx_lock(&reply->dr_lock);
+    door_reply_resource_bind_locked(reply, source, call);
+    mtx_unlock(&reply->dr_lock);
+    data = NULL;
+    bzero(&fds, sizeof(fds));
+    error = door_fd_bundle_capture(td, desc->dirsd_desc_ptr,
+        desc->dirsd_count, -1, &fds);
+    if (error == 0 && send->dirs_size != 0) {
+        data = malloc(send->dirs_size, M_DOORFS, M_WAITOK);
+        error = copyin((const void *)(uintptr_t)send->dirs_ptr, data, send->dirs_size);
+    }
+    if (error != 0)
+        goto out;
+    for (uint32_t i = 0; i < ool_count; i++)
+        door_fd_bundle_prepend_ool(&fds);
+    if (root && call->dc_async && call->dc_async_target != NULL) {
+        mtx_lock(&call->dc_async_target->d_lock);
+        error = call->dc_async_target->d_revoked ? ECANCELED : 0;
+        mtx_unlock(&call->dc_async_target->d_lock);
+        if (error != 0)
+            goto out;
+    }
+
+    mtx_lock(&source->d_lock);
+    mtx_lock(&reply->dr_lock);
+    if (ds->ds_call != call || call->dc_state != DOOR_CALL_ACTIVE || reply->dr_done)
+        error = ECANCELED;
+    else if (source->d_revoked || source->d_orphaning)
+        error = EBADF;
+    else if (call->dc_type != DOOR_CALL_RPC ||
+        atomic_load_acq_int(&call->dc_request_ready) == 0 ||
+        (call->dc_oneway && (!call->dc_async || !call->dc_server_delivered)) ||
+        call->dc_forward_detached ||
+        call->dc_shm_region != NULL ||
+        (root && call->dc_async && ((!call->dc_async_reply_desc && fds.df_count != 0) ||
+        !call->dc_async_reserved || call->dc_async_target == NULL)))
+        error = ENOTSUP;
+    else if (reply->dr_ool_busy)
+        error = EBUSY;
+    else
+        error = door_check_limits_locked(source, send->dirs_size, fds.df_count);
+    if (error == 0 && root) {
+        reply->dr_accept_desc = (source->d_attributes & DOOR_REFUSE_DESC) == 0;
+        reply->dr_desc_max = source->d_desc_max;
+        reply->dr_min = source->d_data_min;
+        reply->dr_max = MIN(source->d_data_max, DOOR_FORWARD_DATA_MAX);
+    }
+    if (error == 0 && !reply->dr_accept_desc && fds.df_count != 0)
+        error = ENOTSUP;
+    if (error == 0 && (fds.df_count > reply->dr_desc_max ||
+        send->dirs_size < reply->dr_min || send->dirs_size > reply->dr_max))
+        error = EMSGSIZE;
+    if (error == 0)
+        error = door_reply_resource_guard_locked(reply, &fds, NULL);
+    if (error == 0)
+        reply->dr_ool_busy = true;
+    mtx_unlock(&reply->dr_lock);
+    mtx_unlock(&source->d_lock);
+    if (error != 0)
+        goto out;
+
+    if (batch != NULL)
+        error = door_ool_consumev_files(td, batch->ranges, batch->count, fds.df_files);
+    else
+        error = door_ool_consume_file(td, ool->diroo_source, ool->diroo_size,
+            &fds.df_files[0]);
+    if (error != 0) {
+        mtx_lock(&reply->dr_lock);
+        reply->dr_ool_busy = false;
+        mtx_unlock(&reply->dr_lock);
+        goto out;
+    }
+    /* From this point no error may be returned: even a canceled reply has
+     * accepted source ownership. Source closes never run under either lock. */
+    door_fd_bundle_move_sources(td, NULL, NULL, &fds);
+    for (uint32_t n = 0; n < fds.df_count; n++)
+        fds.df_flags[n] &= ~DOOR_DESC_F_MOVE;
+    origin = NULL;
+    detached = false;
+    mtx_lock(&source->d_lock);
+    mtx_lock(&reply->dr_lock);
+    reply->dr_ool_busy = false;
+    publish = ds->ds_call == call && call->dc_state == DOOR_CALL_ACTIVE &&
+        !reply->dr_done;
+    if (publish && root) {
+        /* Link only after VM success. Failed preparation never changes the
+         * continuation, cancellation path or request-resource ownership. */
+        refcount_acquire(&reply->dr_refs);
+        call->dc_forward_reply = reply;
+        call->dc_forward_detached = true;
+        if (call->dc_async) {
+            door_call_hold(call);
+            reply->dr_async_origin = call;
+            reply->dr_async_source = source;
+            door_hold(source);
+        } else {
+            reply->dr_client = call->dc_client_td;
+            reply->dr_peer = call->dc_server_td;
+            reply->dr_wchan = &call->dc_cv;
+            reply->dr_legacy_cv = &call->dc_cv;
+        }
+    }
+    if (ds->ds_call == call) {
+        /* Successful roots retain their ID/active anchor for original CALL
+         * collection. Children and already canceled calls leave this service. */
+        if (!(publish && root) && (call->dc_state == DOOR_CALL_ACTIVE ||
+            call->dc_state == DOOR_CALL_CANCELLED)) {
+            TAILQ_REMOVE(&source->d_active, call, dc_link);
+            door_call_id_remove_locked(source, call);
+            source->d_active_count--;
+            if (call->dc_state == DOOR_CALL_ACTIVE)
+                call->dc_state = DOOR_CALL_DONE;
+        }
+        ds->ds_call = NULL;
+        call->dc_server_td = NULL;
+        door_server_set_waiting_locked(source, ds, false);
+        detached = true;
+    }
+    if (publish) {
+        reply->dr_done = true;
+        reply->dr_publishing = true;
+        reply->dr_error = 0;
+        origin = reply->dr_async_origin;
+        reply->dr_async_origin = NULL;
+    }
+    mtx_unlock(&reply->dr_lock);
+    mtx_unlock(&source->d_lock);
+    if (publish)
+        door_reply_finish_fds(reply, td, origin, 0, &data, send->dirs_size,
+            &fds, true);
+    if (detached)
+        door_call_drop(call); /* former SERVER ownership */
+    error = 0;
+out:
+    door_fd_bundle_drop(&fds, td);
+    free(data, M_DOORFS);
+    door_forward_reply_drop(reply);
+    door_call_drop(call); /* local pin */
+    return (error);
+}
+
+int
+door_return_ool_consume_bound(struct thread *td,
+    const struct door_ioc_return_ool *arg)
+{
+    return (door_return_ool_consume_impl(td, arg, NULL));
+}
+
+int
+door_return_ool_consumev_bound(struct thread *td,
+    const struct door_ioc_return_oolv *arg, const struct door_ool_batch *batch)
+{
+    struct door_ioc_return_ool legacy = {
+        .dirt_reply = { .diroo_reply = arg->dirtv_reply.dirov_reply },
+        .dirt_call_id = arg->dirtv_call_id
+    };
+
+    return (door_return_ool_consume_impl(td, &legacy, batch));
+}
+
+/* An armed reply loses its receiver independently of service revoke. */
+static void
+door_reply_receiver_lost(struct door_forward_reply *reply, int reason)
+{
+    struct door_async_batch batch;
+    struct door_call *origin;
+    origin = NULL;
+    mtx_lock(&reply->dr_lock);
+    if (!reply->dr_done) {
+        reply->dr_done = true;
+        reply->dr_receiver_lost = true;
+        reply->dr_error = reason;
+        origin = reply->dr_async_origin;
+        reply->dr_async_origin = NULL;
+        (void)door_forward_reply_wake_locked(reply, false);
+    }
+    mtx_unlock(&reply->dr_lock);
+    door_reply_watch_finish(reply);
+    if (origin != NULL) {
+        door_async_batch_init(&batch);
+        mtx_lock(&reply->dr_async_source->d_lock);
+        door_forward_async_complete_locked(reply->dr_async_source, origin,
+            reason, NULL, 0, &batch);
+        mtx_unlock(&reply->dr_async_source->d_lock);
+        door_async_batch_flush(&batch);
+    }
+}
+
+int
+door_reply_watch_fd(struct thread *td, int fd, struct door_ioc_reply_watch *arg)
+{
+    struct door_reply_cap *cap;
+    struct door_forward_reply *reply;
+    cap_rights_t rights;
+    struct file *fp;
+    int error;
+    error = fget(td, fd, cap_rights_init_one(&rights, CAP_EVENT), &fp);
+    if (error != 0)
+        return (error);
+    if (fp->f_ops != &door_reply_cap_fileops) {
+        fdrop(fp, td);
+        return (EINVAL);
+    }
+    cap = fp->f_data;
+    reply = cap->reply;
+    mtx_lock(&reply->dr_lock);
+    if (!cap->armed) {
+        mtx_unlock(&reply->dr_lock);
+        fdrop(fp, td);
+        return (EAGAIN);
+    }
+    mtx_unlock(&reply->dr_lock);
+    door_reply_watch_register(reply);
+    mtx_lock(&reply->dr_lock);
+    error = cap->armed ? 0 : EAGAIN;
+    arg->dirw_state = !reply->dr_done || reply->dr_publishing ?
+        DOOR_REPLY_PENDING : reply->dr_receiver_lost ?
+        DOOR_REPLY_CLIENT_GONE : DOOR_REPLY_COMPLETED;
+    arg->dirw_error = arg->dirw_state == DOOR_REPLY_PENDING ? 0 : reply->dr_error;
+    mtx_unlock(&reply->dr_lock);
+    fdrop(fp, td);
+    return (error);
+}
+
+/* Queue state is the predicate; notifications are only hints. */
+void
+door_receiver_notify_locked(struct door *door)
+{
+	door_send_possible_notify_locked(door);
+	if (!door->d_receive_manual)
+		return;
+	mtx_assert(&door->d_lock, MA_OWNED);
+	cv_broadcast(&door->d_receive_cv);
+	selwakeup(&door->d_receive_sel);
+	KNOTE_LOCKED(&door->d_completion_knlist, 0);
+	door_receive_set_notify_locked(door);
+}
+
+static void
+door_receive_trailer_fill_locked(struct door *door, struct door_call *call,
+    struct door_receive_trailer *trailer)
+{
+    mtx_assert(&door->d_lock, MA_OWNED);
+    bzero(trailer, sizeof(*trailer));
+    trailer->drt_version = DOOR_RECEIVE_TRAILER_VERSION;
+    trailer->drt_size = sizeof(*trailer);
+    trailer->drt_endpoint = door->d_uniquifier;
+    trailer->drt_receive_epoch = door->d_receive_epoch;
+    trailer->drt_call_id = call->dc_id;
+    trailer->drt_fd_count = call->dc_request_fds.df_count;
+    trailer->drt_forward_depth = call->dc_forward_depth;
+    if (call->dc_send_once)
+        trailer->drt_flags |= DOOR_RECEIVE_TRAILER_NO_REPLY;
+    if (call->dc_async)
+        trailer->drt_flags |= DOOR_RECEIVE_TRAILER_ASYNC_TRANSPORT;
+    if (call->dc_forward_depth != 0)
+        trailer->drt_flags |= DOOR_RECEIVE_TRAILER_FORWARDED;
+    for (uint32_t i = 0; i < call->dc_request_fds.df_count; i++) {
+        if (door_ool_is_file(call->dc_request_fds.df_files[i]))
+            trailer->drt_ool_count++;
+        else if (door_cap_array_is_file(call->dc_request_fds.df_files[i]))
+            trailer->drt_cap_array_count++;
+    }
+    if (trailer->drt_ool_count != 0)
+        trailer->drt_flags |= DOOR_RECEIVE_TRAILER_HAS_OOL;
+    if (trailer->drt_cap_array_count != 0)
+        trailer->drt_flags |= DOOR_RECEIVE_TRAILER_HAS_CAP_ARRAY;
+}
+
+/* No callback/binding exists. Pin one queue head across faultable operations,
+ * then atomically detach it into the same reply object used by forwarding.
+ * FD installation and both copyouts precede commit; rollback leaves a live
+ * request queued unless cancel/revoke independently removed it. */
+int
+door_receive_request_full(struct door *door, struct thread *td,
+    struct door_ioc_receive *arg, void *user_arg, int *fdp,
+    struct door_ioc_receive_desc *descriptors, size_t extended_size, uint64_t expected_epoch)
+{
+    struct door_forward_reply *reply;
+    struct door_reply_cap *cap;
+    struct door_call *call;
+    struct file *fp;
+    struct door_kdesc *installed;
+    struct door_receive_trailer *trailer = NULL;
+    struct door_receive_ool_ctl *ool = NULL;
+    struct door_receive_ool *maps = NULL;
+    struct door_receive_claim_txn *claims = NULL;
+    uint32_t map_count = 0, nmapped = 0;
+    size_t record_size;
+    uint64_t epoch;
+    uint32_t count, capacity, ninstalled;
+    bool drop_queue = false, message, claim_locked = false;
+    int error, fd;
+
+    if (arg->direc_version != DOOR_ABI_VERSION ||
+        (arg->direc_flags & ~(DOOR_RECEIVE_NONBLOCK | DOOR_RECEIVE_WITH_TRAILER | DOOR_RECEIVE_MAP_OOL | DOOR_RECEIVE_CLAIM_RIGHTS)) != 0 ||
+        arg->direc_reserved != 0)
+        return (EINVAL);
+    if ((arg->direc_flags & DOOR_RECEIVE_CLAIM_RIGHTS) != 0 && descriptors == NULL)
+        return (EINVAL);
+    record_size = descriptors != NULL ? sizeof(*descriptors) : sizeof(*arg);
+    if ((arg->direc_flags & DOOR_RECEIVE_MAP_OOL) != 0) {
+        if (descriptors == NULL ||
+            (arg->direc_flags & DOOR_RECEIVE_WITH_TRAILER) == 0 ||
+            (extended_size != sizeof(struct door_ioc_receive_desc_ool) &&
+            extended_size != sizeof(struct door_ioc_receive_set_ool) &&
+            extended_size != sizeof(struct door_ioc_receive_set_wait_ool)))
+            return (EINVAL);
+        ool = (void *)((char *)arg + extended_size - sizeof(*ool));
+        if (ool->droc_capacity > DOOR_MAX_DESC)
+            return (E2BIG);
+        if (ool->droc_count != 0 || (ool->droc_capacity != 0 && ool->droc_ptr == 0))
+            return (EINVAL);
+    }
+    if ((arg->direc_flags & DOOR_RECEIVE_WITH_TRAILER) != 0) {
+        if (descriptors == NULL ||
+            (ool == NULL && extended_size != sizeof(struct door_ioc_receive_desc_trailer) &&
+            extended_size != sizeof(struct door_ioc_receive_set_trailer) &&
+            extended_size != sizeof(struct door_ioc_receive_set_wait_trailer)))
+            return (EINVAL);
+        trailer = (void *)((char *)arg +
+            extended_size - sizeof(*trailer) - (ool != NULL ? sizeof(*ool) : 0));
+        bzero(trailer, sizeof(*trailer));
+    } else if (extended_size > sizeof(struct door_ioc_receive_set))
+        return (EINVAL);
+    if (extended_size != 0) {
+        if (extended_size < record_size)
+            return (EINVAL);
+        record_size = extended_size;
+    }
+    capacity = descriptors != NULL ? descriptors->dird_capacity : 0;
+    if (capacity > DOOR_MAX_DESC)
+        return (E2BIG);
+    if (capacity != 0 && descriptors->dird_desc_ptr == 0)
+        return (EINVAL);
+    if (descriptors != NULL)
+        descriptors->dird_count = 0;
+    installed = NULL;
+    ninstalled = 0;
+    arg->direc_id = 0;
+    arg->direc_size = 0;
+    bzero(&arg->direc_cred, sizeof(arg->direc_cred));
+    error = door_owner_lock(door, td->td_proc);
+    if (error != 0)
+        return (error);
+    if (!door->d_receive_manual) {
+        door_send_possible_notify_locked(door);
+        mtx_unlock(&door->d_lock);
+        return (EOPNOTSUPP);
+    }
+    epoch = door->d_receive_epoch;
+    if (expected_epoch != 0 && epoch != expected_epoch) {
+        error = EPERM;
+        goto unlock;
+    }
+    for (;;) {
+        if (door->d_receive_epoch != epoch) {
+            error = EPERM;
+            goto unlock;
+        }
+        if (door->d_revoked || door->d_orphaning) {
+            error = EBADF;
+            goto unlock;
+        }
+        if (!door->d_receive_busy && !TAILQ_EMPTY(&door->d_pending) &&
+            atomic_load_acq_int(&TAILQ_FIRST(&door->d_pending)->dc_request_ready) != 0)
+            break;
+        if ((arg->direc_flags & DOOR_RECEIVE_NONBLOCK) != 0) {
+            error = EAGAIN;
+            goto unlock;
+        }
+        error = cv_wait_sig(&door->d_receive_cv, &door->d_lock);
+        if (error != 0)
+            goto unlock;
+    }
+    call = TAILQ_FIRST(&door->d_pending);
+    arg->direc_size = call->dc_request.dx_size;
+    count = call->dc_request_fds.df_count;
+    if (descriptors != NULL)
+        descriptors->dird_count = count;
+    if (ool != NULL) {
+        for (uint32_t i = 0; i < count; i++)
+            if (door_ool_is_file(call->dc_request_fds.df_files[i]))
+                map_count++;
+        ool->droc_count = map_count;
+    }
+    if (arg->direc_capacity < arg->direc_size || capacity < count ||
+        (ool != NULL && ool->droc_capacity < map_count)) {
+        door_receiver_notify_locked(door);
+        door_send_possible_notify_locked(door);
+        mtx_unlock(&door->d_lock);
+        error = copyout(arg, user_arg, record_size);
+        return (error == 0 ? EMSGSIZE : error);
+    }
+    KASSERT(call->dc_type == DOOR_CALL_RPC && call->dc_cred != NULL &&
+        call->dc_shm_region == NULL,
+        ("unsupported request in manual receive queue"));
+    door->d_receive_busy = true;
+    door_call_hold(call);
+    message = call->dc_send_once;
+    reply = call->dc_forward_reply;
+    if (reply != NULL)
+        refcount_acquire(&reply->dr_refs);
+    arg->direc_id = call->dc_id;
+    door_export_cred(call, &arg->direc_cred);
+    if (trailer != NULL) {
+        door_receive_trailer_fill_locked(door, call, trailer);
+    }
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    fp = NULL;
+    cap = NULL;
+    fd = -1;
+    if (message) {
+        arg->direc_flags |= DOOR_RECEIVE_NO_REPLY;
+    } else {
+        if (reply == NULL)
+            reply = door_forward_reply_alloc();
+        cap = malloc(sizeof(*cap), M_DOORFS, M_WAITOK | M_ZERO);
+        cap->reply = reply;
+        mtx_lock(&reply->dr_lock);
+        door_reply_resource_bind_locked(reply, door, call);
+        mtx_unlock(&reply->dr_lock);
+        cap->source_pin = door;
+        door_hold(door);
+        error = falloc_noinstall(td, &fp);
+        if (error != 0) {
+            door_forward_reply_drop(reply);
+            door_drop(door);
+            free(cap, M_DOORFS);
+            goto release;
+        }
+        finit(fp, FWRITE, DTYPE_DOOR, cap, &door_reply_cap_fileops);
+        error = finstall(td, fp, &fd, O_CLOEXEC, NULL);
+        if (error != 0) {
+            fdrop(fp, td);
+            goto release;
+        }
+    }
+    error = 0;
+    if ((arg->direc_flags & DOOR_RECEIVE_CLAIM_RIGHTS) != 0) {
+        error = door_receive_claim_prepare(td, door, &call->dc_request_fds, &claims);
+        if (error != 0)
+            goto rollback;
+    }
+    if (count != 0) {
+        installed = mallocarray(count, sizeof(*installed), M_DOORFS,
+            M_WAITOK | M_ZERO);
+        for (; ninstalled < count; ninstalled++) {
+            struct filecaps caps;
+            const struct filecaps *policy = &call->dc_request_fds.df_caps[ninstalled];
+            struct file *import = door_receive_claim_import(claims,
+                call->dc_request_fds.df_files[ninstalled], &policy);
+
+            /* finstall consumes caps. Keep the immutable captured policy
+             * intact so a failed receive can retry with identical rights.
+             * The pinned call owns this stable snapshot, including ioctls. */
+            filecaps_init(&caps);
+            (void)filecaps_copy(policy, &caps, true);
+            error = finstall(td, import,
+                &installed[ninstalled].dd_fd, O_CLOEXEC, &caps);
+            filecaps_free(&caps);
+            if (error != 0)
+                break;
+        }
+    }
+    if (error == 0 && map_count != 0) {
+        maps = mallocarray(map_count, sizeof(*maps), M_DOORFS, M_WAITOK | M_ZERO);
+        for (uint32_t i = 0; i < count; i++) {
+            if (!door_ool_is_file(call->dc_request_fds.df_files[i]))
+                continue;
+            maps[nmapped].dro_index = i;
+            error = door_ool_receive_map(td, call->dc_request_fds.df_files[i],
+                &call->dc_request_fds.df_caps[i], &maps[nmapped]);
+            if (error != 0)
+                break;
+            nmapped++;
+        }
+    }
+    if (error == 0 && map_count != 0)
+        error = copyout(maps, (void *)(uintptr_t)ool->droc_ptr,
+            map_count * sizeof(*maps));
+    if (error == 0 && arg->direc_size != 0)
+        error = door_xfer_copyout(&call->dc_request, td, arg->direc_ptr);
+    if (error == 0 && count != 0)
+        error = copyout(installed,
+            (void *)(uintptr_t)descriptors->dird_desc_ptr,
+            count * sizeof(*installed));
+    if (error == 0)
+        error = copyout(arg, user_arg, record_size);
+    drop_queue = false;
+    if (error == 0 && claims != NULL) {
+        error = door_receive_claim_lock(td, claims);
+        if (error != 0)
+            goto rollback;
+        claim_locked = true;
+    } else {
+        /* Failed copyout/install never needs source ownership locks. */
+        mtx_lock(&door->d_lock);
+    }
+    if (error == 0 && door->d_receive_epoch != epoch)
+        error = EPERM;
+    if (error == 0 && (door->d_revoked || door->d_orphaning))
+        error = EBADF;
+    if (error == 0 && (call->dc_state != DOOR_CALL_PENDING ||
+        TAILQ_FIRST(&door->d_pending) != call))
+        error = ECANCELED;
+    if (error == 0 && claims != NULL)
+        door_receive_claim_commit(td, claims);
+    if (error == 0 && message) {
+        TAILQ_REMOVE(&door->d_pending, call, dc_link);
+        door_call_id_remove_locked(door, call);
+        door->d_pending_count--;
+        call->dc_state = DOOR_CALL_DONE;
+        call->dc_server_delivered = true;
+        drop_queue = true;
+    } else if (error == 0) {
+        mtx_lock(&reply->dr_lock);
+        TAILQ_REMOVE(&door->d_pending, call, dc_link);
+        door_call_id_remove_locked(door, call);
+        door->d_pending_count--;
+        if (call->dc_forward_reply == NULL) {
+            refcount_acquire(&reply->dr_refs);
+            call->dc_forward_reply = reply;
+            call->dc_forward_detached = true;
+            call->dc_state = DOOR_CALL_ACTIVE;
+            TAILQ_INSERT_TAIL(&door->d_active, call, dc_link);
+            door_call_id_insert_locked(door, call);
+            door->d_active_count++;
+            if (call->dc_async) {
+                door_call_hold(call);
+                reply->dr_async_origin = call;
+                reply->dr_async_source = door;
+                door_hold(door);
+            } else {
+                reply->dr_client = call->dc_client_td;
+                reply->dr_peer = NULL;
+                reply->dr_wchan = &call->dc_cv;
+                reply->dr_legacy_cv = &call->dc_cv;
+            }
+            reply->dr_accept_desc = (door->d_attributes & DOOR_REFUSE_DESC) == 0 &&
+                (!call->dc_async || call->dc_async_reply_desc);
+            reply->dr_desc_max = door->d_desc_max;
+            reply->dr_min = door->d_data_min;
+            reply->dr_max = MIN(door->d_data_max, DOOR_FORWARD_DATA_MAX);
+        } else {
+            /* Already forwarded work may outlive original cancellation.
+             * Its delivered reply FD then correctly rejects with EALREADY. */
+            call->dc_state = DOOR_CALL_DONE;
+        }
+        door_forward_reply_retarget_locked(reply, NULL);
+        call->dc_server_delivered = true;
+        call->dc_server_td = NULL;
+        cap->armed = true;
+        drop_queue = call->dc_oneway;
+        mtx_unlock(&reply->dr_lock);
+    }
+    if (claim_locked)
+        door_receive_claim_unlock(td, claims);
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+rollback:
+    if (error != 0) {
+        while (nmapped != 0)
+            door_ool_receive_unmap(td, &maps[--nmapped]);
+        while (ninstalled != 0) {
+            ninstalled--;
+            fdclose(td, door_receive_claim_import(claims,
+                call->dc_request_fds.df_files[ninstalled], NULL),
+                installed[ninstalled].dd_fd);
+        }
+        if (fp != NULL)
+            fdclose(td, fp, fd);
+    } else
+        *fdp = message ? 0 : fd;
+    if (fp != NULL)
+        fdrop(fp, td);
+    door_receive_claim_drop(td, claims);
+    free(maps, M_DOORFS);
+    free(installed, M_DOORFS);
+    if (drop_queue)
+        door_call_drop(call);
+release:
+    mtx_lock(&door->d_lock);
+    door->d_receive_busy = false;
+    door_receiver_notify_locked(door);
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    door_call_drop(call);
+    return (error);
+unlock:
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    return (error);
+}
+
+int
+door_receive_request(struct door *door, struct thread *td,
+    struct door_ioc_receive *arg, void *user_arg, int *fdp,
+    struct door_ioc_receive_desc *descriptors)
+{
+    return (door_receive_request_full(door, td, arg, user_arg, fdp, descriptors, 0, 0));
+}
+
 int
 door_async_call(struct door *door, struct door *target,
-    const struct door_ioc_async_call *arg, struct thread *td)
+    const struct door_ioc_async_call *arg, struct thread *td,
+    uint64_t desc_ptr, uint32_t desc_count)
 {
 	struct door_server_binding *ds;
 	struct door_call *call;
 	uint8_t *storage;
 	size_t capacity, size;
 	int error;
+	bool move;
 
 	if (arg->diac_version != DOOR_ABI_VERSION ||
 	    (arg->diac_flags & ~DOOR_ASYNC_F_MASK) != 0 ||
@@ -2093,8 +5198,13 @@ door_async_call(struct door *door, struct door *target,
 	    (target->d_attributes & DOOR_ONEWAY) == 0) {
 		return (EINVAL);
 	}
+	if (desc_count > DOOR_ASYNC_DESC_MAX)
+		return (E2BIG);
+	if (desc_count != 0 && desc_ptr == 0)
+		return (EINVAL);
 	size = (size_t)arg->diac_request_size;
-	if (size > DOOR_ASYNC_REQUEST_MAX) {
+	if (size > DOOR_ASYNC_REQUEST_MAX ||
+	    (door->d_receive_manual && size > DOOR_FORWARD_DATA_MAX)) {
 		return (EMSGSIZE);
 	}
 
@@ -2113,6 +5223,7 @@ door_async_call(struct door *door, struct door *target,
 		target->d_async_reserved++;
 		error = 0;
 	}
+	door_send_possible_notify_locked(target);
 	mtx_unlock(&target->d_lock);
 
 	if (error != 0) {
@@ -2156,7 +5267,14 @@ door_async_call(struct door *door, struct door *target,
 
 	if (error != 0)
 		goto fail;
-	atomic_store_rel_int(&call->dc_request_ready, 1);
+	error = door_fd_bundle_capture(td, desc_ptr, desc_count, -1,
+	    &call->dc_request_fds);
+	if (error != 0)
+		goto fail;
+	move = door_fd_bundle_has_move(&call->dc_request_fds);
+	call->dc_early_dispatch = move;
+	/* A receiver must not export the request until source MOVE completes. */
+	atomic_store_rel_int(&call->dc_request_ready, !move);
 
 
 	mtx_lock(&door->d_lock);
@@ -2164,8 +5282,9 @@ door_async_call(struct door *door, struct door *target,
 	if (door->d_revoked)
 		error = EBADF;
 	else
-		error = door_check_limits_locked(door, size, 0);
-	if (error == 0 && door->d_pending_count >= DOOR_ONEWAY_PENDING_MAX)
+		error = door_request_limits_locked(door, call, size, desc_count);
+	if (error == 0 && door->d_pending_count + door->d_async_reserved >=
+	    DOOR_ONEWAY_PENDING_MAX)
 		error = EAGAIN;
 
 
@@ -2186,6 +5305,18 @@ door_async_call(struct door *door, struct door *target,
 	if (error != 0)
 		goto fail;
 
+	/* Admission committed: even a concurrent cancel/revoke cannot turn
+	 * this submit into failure or restore sender ownership. The local ref
+	 * pins captured files until all identity-checked source closes finish.
+	 * fdclose may sleep, so it must run without the endpoint mutex. */
+	if (move) {
+		door_fd_bundle_move_sources(td, door, call, &call->dc_request_fds);
+		mtx_lock(&door->d_lock);
+		atomic_store_rel_int(&call->dc_request_ready, 1);
+		cv_broadcast(&call->dc_cv);
+		door_receiver_notify_locked(door);
+		mtx_unlock(&door->d_lock);
+	}
 	door_call_local_drop(call);
 
 	return (0);
@@ -2194,6 +5325,7 @@ fail:
 
 	mtx_lock(&target->d_lock);
 	target->d_async_reserved--;
+	door_send_possible_notify_locked(target);
 	mtx_unlock(&target->d_lock);
 	call->dc_async_reserved = false;
 	door_call_local_drop(call);
@@ -2232,10 +5364,26 @@ door_async_recv_desc(struct door *door, struct door *target,
 	door_call_hold(call);
 	mtx_unlock(&door->d_lock);
 
-	error = door_fd_bundle_install(td, &call->dc_reply_fds,
-	    arg->diard_desc_ptr, arg->diard_capacity, NULL);
+	error = door_fd_bundle_install_flags(td, &call->dc_reply_fds,
+	    arg->diard_desc_ptr, arg->diard_capacity, NULL,
+	    call->dc_reply_admitted ? O_CLOEXEC : 0);
 
-	mtx_lock(&door->d_lock);
+    mtx_lock(&door->d_lock);
+    if (call->dc_reply_admitted) {
+        call->dc_async_receiving = false;
+        if (error == 0) {
+            call->dc_reply_install_done = true;
+            *count = call->dc_reply_fds.df_count;
+        }
+        if ((error == 0 || call->dc_reply_notification_gone) &&
+            call->dc_id_owner == door) {
+            TAILQ_REMOVE(&door->d_async_replies, call, dc_async_reply_link);
+            door_call_id_remove_locked(door, call);
+        }
+        mtx_unlock(&door->d_lock);
+        door_call_drop(call);
+        return (error);
+    }
 	call->dc_reply_install_error = error;
 	call->dc_reply_install_done = true;
 	cv_broadcast(&call->dc_cv);
@@ -2248,6 +5396,647 @@ door_async_recv_desc(struct door *door, struct door *target,
 	mtx_unlock(&door->d_lock);
 	door_call_drop(call);
 	return (error);
+}
+
+/* Admission and consumption share the endpoint lock. A rejected attempt never
+ * spends the right or commits MOVE; an admitted message has no reply waiter. */
+int
+door_send_once_submit(struct door_send_once *cap, struct thread *td,
+    const struct door_ioc_send_once_send *arg)
+{
+    struct door *door = cap->door;
+    struct door_call *call;
+    struct door_server_binding *ds;
+    uint8_t *storage = NULL;
+    size_t capacity = 0, size;
+    bool move;
+    int error;
+
+    if (arg->disos_version != DOOR_ABI_VERSION || arg->disos_flags != 0 ||
+        arg->disos_reserved != 0 || arg->disos_data_size > SIZE_MAX ||
+        (arg->disos_data_size != 0 && arg->disos_data_ptr == 0) ||
+        (arg->disos_desc_count != 0 && arg->disos_desc_ptr == 0))
+        return (EINVAL);
+    if (arg->disos_desc_count > DOOR_MAX_DESC)
+        return (E2BIG);
+    if (arg->disos_data_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    size = (size_t)arg->disos_data_size;
+    mtx_lock(&door->d_lock);
+    if (cap->spent)
+        error = EALREADY;
+    else if (door->d_revoked || door->d_orphaning)
+        error = EBADF;
+    else if (cap->busy)
+        error = EBUSY;
+    else {
+        cap->busy = true;
+        error = 0;
+    }
+    mtx_unlock(&door->d_lock);
+    if (error != 0)
+        return (error);
+
+    if (size != 0 && size < DOOR_REQUEST_PAGE_THRESHOLD)
+        call = door_call_alloc_inline(size, &storage, &capacity);
+    else
+        call = door_call_alloc_fixed();
+    refcount_init(&call->dc_refs, 1);
+    call->dc_state = DOOR_CALL_PENDING;
+    call->dc_type = DOOR_CALL_RPC;
+    call->dc_oneway = true;
+    call->dc_send_once = true;
+    /* Native RECEIVE always exports credentials, including NO_CRED endpoints. */
+    call->dc_cred = crhold(td->td_ucred);
+    call->dc_pid = td->td_proc->p_pid;
+    if (size == 0)
+        error = 0;
+    else if (size >= DOOR_REQUEST_PAGE_THRESHOLD)
+        error = door_xfer_capture_request_snapshot(&call->dc_request, td,
+            arg->disos_data_ptr, size);
+    else
+        error = door_xfer_capture_request_prealloc(&call->dc_request, td,
+            arg->disos_data_ptr, size, storage, capacity);
+    if (error == 0)
+        error = door_fd_bundle_capture(td, arg->disos_desc_ptr,
+            arg->disos_desc_count, -1, &call->dc_request_fds);
+    if (error != 0)
+        goto fail;
+    move = door_fd_bundle_has_move(&call->dc_request_fds);
+    call->dc_early_dispatch = move;
+    atomic_store_rel_int(&call->dc_request_ready, !move);
+    mtx_lock(&door->d_lock);
+    if (door->d_revoked || door->d_orphaning)
+        error = EBADF;
+    else
+        error = door_request_limits_locked(door, call, size, arg->disos_desc_count);
+    if (error == 0 && door->d_pending_count + door->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+        error = EAGAIN;
+    if (error == 0) {
+        do {
+            call->dc_id = door->d_next_call_id++;
+            if (door->d_next_call_id == 0) door->d_next_call_id = 1;
+        } while (door_call_check_id_locked(door, call->dc_id) != 0);
+        cap->spent = true; /* one irrevocable commit for every alias */
+        cap->busy = false;
+        door_send_once_notify_locked(cap);
+        door_call_hold(call); /* queue/server ownership */
+        ds = door_call_dispatch_locked(door, call);
+        if (ds != NULL) door_server_wake_async_locked(ds);
+    }
+    mtx_unlock(&door->d_lock);
+    if (error != 0)
+        goto fail;
+    /* Only successful admission commits MOVE, even if revoke races now. */
+    if (move) {
+        door_fd_bundle_move_sources(td, door, call, &call->dc_request_fds);
+        mtx_lock(&door->d_lock);
+        atomic_store_rel_int(&call->dc_request_ready, 1);
+        cv_broadcast(&call->dc_cv);
+        door_receiver_notify_locked(door);
+        mtx_unlock(&door->d_lock);
+    }
+    door_call_local_drop(call);
+    return (0);
+fail:
+    mtx_lock(&door->d_lock);
+    cap->busy = false;
+    door_send_once_notify_locked(cap);
+    mtx_unlock(&door->d_lock);
+    door_call_local_drop(call);
+    return (error);
+}
+
+/* Reserve the new OOL resource before any source-range mutation. Existing
+ * file/caps references transfer to new arrays; no rights are recaptured. */
+static void
+door_fd_bundle_prepend_ool(struct door_fd_bundle *bundle)
+{
+	struct door_fd_bundle old = *bundle;
+	uint32_t count = old.df_count + 1;
+	bzero(bundle, sizeof(*bundle));
+	bundle->df_receive_guard = old.df_receive_guard;
+	bundle->df_gc = old.df_gc;
+	bundle->df_count = count;
+	bundle->df_files = mallocarray(count, sizeof(*bundle->df_files), M_DOORFS, M_WAITOK | M_ZERO);
+	bundle->df_caps = mallocarray(count, sizeof(*bundle->df_caps), M_DOORFS, M_WAITOK | M_ZERO);
+	bundle->df_flags = mallocarray(count, sizeof(*bundle->df_flags), M_DOORFS, M_WAITOK | M_ZERO);
+	bundle->df_source_fds = mallocarray(count, sizeof(*bundle->df_source_fds), M_DOORFS, M_WAITOK | M_ZERO);
+	filecaps_fill(&bundle->df_caps[0]);
+	bundle->df_source_fds[0] = -1;
+	for (uint32_t n = 0; n < old.df_count; n++) {
+		bundle->df_files[n + 1] = old.df_files[n];
+		filecaps_move(&old.df_caps[n], &bundle->df_caps[n + 1]);
+		bundle->df_flags[n + 1] = old.df_flags[n];
+		bundle->df_source_fds[n + 1] = old.df_source_fds[n];
+	}
+	free(old.df_files, M_DOORFS);
+	free(old.df_caps, M_DOORFS);
+	free(old.df_flags, M_DOORFS);
+	free(old.df_source_fds, M_DOORFS);
+}
+
+/* New array and message admission share one irreversible commit. Unlike the
+ * standalone constructor, this path installs no sender-side array descriptor. */
+int
+door_send_once_cap_array_submit(struct door_send_once *cap, struct thread *td,
+    const struct door_ioc_cap_array_send *arg)
+{
+    struct door *door = cap->door;
+    struct door_cap_array_txn *txn = NULL;
+    struct door_server_binding *ds;
+    struct door_call *call;
+    uint8_t *storage = NULL;
+    size_t capacity = 0, size;
+    int error;
+
+    if (arg->dicas_version != DOOR_ABI_VERSION || arg->dicas_flags != 0 ||
+        arg->dicas_reserved != 0 || (arg->dicas_count == 0) != (arg->dicas_entries == 0) ||
+        (arg->dicas_size != 0 && arg->dicas_data == 0))
+        return (EINVAL);
+    if (arg->dicas_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    if (arg->dicas_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    size = (size_t)arg->dicas_size;
+    mtx_lock(&door->d_lock);
+    if (cap->spent)
+        error = EALREADY;
+    else if (door->d_revoked || door->d_orphaning)
+        error = EBADF;
+    else if (cap->busy)
+        error = EBUSY;
+    else {
+        cap->busy = true;
+        error = 0;
+    }
+    mtx_unlock(&door->d_lock);
+    if (error != 0)
+        return (error);
+    if (size != 0 && size < DOOR_REQUEST_PAGE_THRESHOLD)
+        call = door_call_alloc_inline(size, &storage, &capacity);
+    else
+        call = door_call_alloc_fixed();
+    refcount_init(&call->dc_refs, 1);
+    call->dc_state = DOOR_CALL_PENDING;
+    call->dc_type = DOOR_CALL_RPC;
+    call->dc_oneway = call->dc_send_once = true;
+    call->dc_cred = crhold(td->td_ucred);
+    call->dc_pid = td->td_proc->p_pid;
+    if (size == 0)
+        error = 0;
+    else if (size >= DOOR_REQUEST_PAGE_THRESHOLD)
+        error = door_xfer_capture_request_snapshot(&call->dc_request, td, arg->dicas_data, size);
+    else
+        error = door_xfer_capture_request_prealloc(&call->dc_request, td,
+            arg->dicas_data, size, storage, capacity);
+    if (error != 0)
+        goto fail;
+    error = door_cap_array_prepare(td, arg->dicas_entries, arg->dicas_count, door, &txn);
+    if (error != 0)
+        goto fail;
+    door_fd_bundle_prepend_ool(&call->dc_request_fds);
+    call->dc_request_fds.df_files[0] = door_cap_array_txn_file(txn);
+    error = door_cap_array_guard_prepare(txn, door,
+        &call->dc_request_fds.df_receive_guard);
+    if (error != 0)
+        goto fail;
+    call->dc_early_dispatch = true;
+    atomic_store_rel_int(&call->dc_request_ready, 0);
+    error = door_cap_array_txn_lock(td, txn);
+    if (error != 0)
+        goto fail;
+    error = door_request_limits_locked(door, call, size, 1);
+    if (error == 0 && door->d_pending_count + door->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+        error = EAGAIN;
+    if (error != 0) {
+        door_cap_array_txn_unlock(txn);
+        goto fail;
+    }
+    do {
+        call->dc_id = door->d_next_call_id++;
+        if (door->d_next_call_id == 0)
+            door->d_next_call_id = 1;
+    } while (door_call_check_id_locked(door, call->dc_id) != 0);
+    door_cap_array_commit_locked(txn);
+    cap->spent = true;
+    cap->busy = false;
+    door_send_once_notify_locked(cap);
+    door_call_hold(call);
+    ds = door_call_dispatch_locked(door, call);
+    if (ds != NULL)
+        door_server_wake_async_locked(ds);
+    door_cap_array_txn_unlock(txn);
+    /* Admission won. Later revoke can discard delivery, not ownership. */
+    door_cap_array_finish(td, txn);
+    mtx_lock(&door->d_lock);
+    atomic_store_rel_int(&call->dc_request_ready, 1);
+    cv_broadcast(&call->dc_cv);
+    door_receiver_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    door_cap_array_txn_drop(td, txn);
+    door_call_local_drop(call);
+    return (0);
+fail:
+    mtx_lock(&door->d_lock);
+    cap->busy = false;
+    door_send_once_notify_locked(cap);
+    mtx_unlock(&door->d_lock);
+    door_call_local_drop(call);
+    door_cap_array_txn_drop(td, txn);
+    return (error);
+}
+
+/* No provisional issuance, index entry or completion reservation escapes on
+ * failure. Both queue capacities and completion ownership join the MAKE locks. */
+int
+door_async_call_cap_array(struct door *door, struct door *target,
+    const struct door_ioc_async_call_cap_array *extended, struct thread *td)
+{
+    const struct door_ioc_async_call *arg = &extended->diaca_call;
+    struct door_cap_array_txn *txn = NULL;
+    struct door_server_binding *ds;
+    struct door_call *call;
+    uint8_t *storage = NULL;
+    size_t capacity = 0, size;
+    int error;
+
+    if (arg->diac_version != DOOR_ABI_VERSION ||
+        (arg->diac_flags & ~DOOR_ASYNC_F_MASK) != 0 || arg->diac_reserved != 0 ||
+        arg->diac_call_id == 0 || extended->diaca_reserved != 0 ||
+        (extended->diaca_count == 0) != (extended->diaca_entries == 0) ||
+        (arg->diac_request_size != 0 && arg->diac_request_ptr == 0))
+        return (EINVAL);
+    if (extended->diaca_count > DOOR_CAP_ARRAY_MAX)
+        return (E2BIG);
+    if (arg->diac_request_size > DOOR_FORWARD_DATA_MAX)
+        return (EMSGSIZE);
+    if ((door->d_attributes & DOOR_ONEWAY) != 0 ||
+        (target->d_attributes & DOOR_ONEWAY) == 0 || target == door)
+        return (EINVAL);
+    size = (size_t)arg->diac_request_size;
+    call = size != 0 && size < DOOR_REQUEST_PAGE_THRESHOLD ?
+        door_call_alloc_inline(size, &storage, &capacity) : door_call_alloc_fixed();
+    refcount_init(&call->dc_refs, 1);
+    call->dc_state = DOOR_CALL_PENDING;
+    call->dc_type = DOOR_CALL_RPC;
+    call->dc_oneway = call->dc_async = true;
+    call->dc_async_reply_desc = (arg->diac_flags & DOOR_ASYNC_F_REPLY_DESC) != 0;
+    call->dc_async_target = target;
+    door_hold(target);
+    TASK_INIT(&call->dc_async_task, 0, door_async_task, call);
+    call->dc_cred = crhold(td->td_ucred);
+    call->dc_pid = td->td_proc->p_pid;
+    if (size == 0)
+        error = 0;
+    else if (size >= DOOR_REQUEST_PAGE_THRESHOLD)
+        error = door_xfer_capture_request_snapshot(&call->dc_request, td,
+            arg->diac_request_ptr, size);
+    else
+        error = door_xfer_capture_request_prealloc(&call->dc_request, td,
+            arg->diac_request_ptr, size, storage, capacity);
+    if (error != 0)
+        goto fail;
+    error = door_cap_array_prepare(td, extended->diaca_entries,
+        extended->diaca_count, door, &txn);
+    if (error != 0)
+        goto fail;
+    error = door_cap_array_txn_add_completion(txn, target);
+    if (error != 0)
+        goto fail;
+    door_fd_bundle_prepend_ool(&call->dc_request_fds);
+    call->dc_request_fds.df_files[0] = door_cap_array_txn_file(txn);
+    error = door_cap_array_guard_prepare(txn, door,
+        &call->dc_request_fds.df_receive_guard);
+    if (error != 0)
+        goto fail;
+    call->dc_early_dispatch = true;
+    atomic_store_rel_int(&call->dc_request_ready, 0);
+    error = door_cap_array_txn_lock(td, txn);
+    if (error != 0)
+        goto fail;
+    error = door_request_limits_locked(door, call, size, 1);
+    if (error == 0 && (door->d_pending_count + door->d_async_reserved >=
+        DOOR_ONEWAY_PENDING_MAX || target->d_async_reserved >= DOOR_ASYNC_OUTSTANDING_MAX ||
+        target->d_pending_count + target->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX))
+        error = EAGAIN;
+    if (error == 0)
+        error = door_call_check_id_locked(door, arg->diac_call_id);
+    if (error == 0) {
+        door_cap_array_commit_locked(txn);
+        target->d_async_reserved++;
+        call->dc_async_reserved = true;
+        call->dc_id = arg->diac_call_id;
+        door_call_hold(call);
+        ds = door_call_dispatch_locked(door, call);
+        if (ds != NULL)
+            door_server_wake_async_locked(ds);
+    }
+    door_cap_array_txn_unlock(txn);
+    if (error != 0)
+        goto fail;
+    /* Accepted ownership survives cancel/revoke/completion loss during finish. */
+    door_cap_array_finish(td, txn);
+    mtx_lock(&door->d_lock);
+    atomic_store_rel_int(&call->dc_request_ready, 1);
+    cv_broadcast(&call->dc_cv);
+    door_receiver_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    door_cap_array_txn_drop(td, txn);
+    door_call_local_drop(call);
+    return (0);
+fail:
+    door_call_local_drop(call);
+    door_cap_array_txn_drop(td, txn);
+    return (error);
+}
+
+/* Admission reservation precedes VM consume, and pins capacity through source
+ * closes. No endpoint lock is held during VM, allocation, copyin or fdclose.
+ * Failed capture releases the reservation/right with the mapping intact.
+ * Successful consume cannot be rolled back by subsequent endpoint death. */
+int
+door_send_once_ool_submit_impl(struct door_send_once *cap, struct thread *td,
+    const struct door_ioc_send_once_ool *extended, const struct door_ool_batch *batch)
+{
+    const struct door_ioc_send_once_send *arg = &extended->disoo_message;
+    struct door *door = cap->door;
+    struct door_call *call;
+    struct door_server_binding *ds;
+    uint8_t *storage = NULL;
+    size_t capacity = 0, size;
+    bool reserved = false;
+    uint32_t ool_count = batch != NULL ? batch->count : 1;
+    int error;
+
+    if (arg->disos_version != DOOR_ABI_VERSION || arg->disos_flags != 0 ||
+        arg->disos_reserved != 0 || arg->disos_data_size > SIZE_MAX ||
+        (arg->disos_data_size != 0 && arg->disos_data_ptr == 0) ||
+        (arg->disos_desc_count != 0 && arg->disos_desc_ptr == 0) ||
+        (extended->disoo_size != 0 && extended->disoo_source == 0) ||
+        extended->disoo_source > UINTPTR_MAX - extended->disoo_size)
+        return (EINVAL);
+    if (ool_count > DOOR_OOL_CONSUMEV_MAX || arg->disos_desc_count > DOOR_MAX_DESC - ool_count)
+        return (E2BIG);
+    if (arg->disos_data_size > DOOR_FORWARD_DATA_MAX || extended->disoo_size > DOOR_OOL_DATA_MAX)
+        return (EMSGSIZE);
+    size = (size_t)arg->disos_data_size;
+    mtx_lock(&door->d_lock);
+    if (cap->spent) error = EALREADY;
+    else if (door->d_revoked || door->d_orphaning) error = EBADF;
+    else if (cap->busy) error = EBUSY;
+    else { cap->busy = true; error = 0; }
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    if (error != 0) return (error);
+
+    if (size != 0 && size < DOOR_REQUEST_PAGE_THRESHOLD)
+        call = door_call_alloc_inline(size, &storage, &capacity);
+    else call = door_call_alloc_fixed();
+    refcount_init(&call->dc_refs, 1);
+    call->dc_state = DOOR_CALL_PENDING;
+    call->dc_type = DOOR_CALL_RPC;
+    call->dc_oneway = call->dc_send_once = true;
+    call->dc_cred = crhold(td->td_ucred);
+    call->dc_pid = td->td_proc->p_pid;
+    if (size == 0) error = 0;
+    else if (size >= DOOR_REQUEST_PAGE_THRESHOLD)
+        error = door_xfer_capture_request_snapshot(&call->dc_request, td, arg->disos_data_ptr, size);
+    else error = door_xfer_capture_request_prealloc(&call->dc_request, td,
+        arg->disos_data_ptr, size, storage, capacity);
+    if (error == 0) error = door_fd_bundle_capture(td, arg->disos_desc_ptr,
+        arg->disos_desc_count, -1, &call->dc_request_fds);
+    if (error != 0) goto fail;
+    for (uint32_t i = 0; i < ool_count; i++)
+        door_fd_bundle_prepend_ool(&call->dc_request_fds);
+
+    mtx_lock(&door->d_lock);
+    if (door->d_revoked || door->d_orphaning) error = EBADF;
+    else error = door_request_limits_locked(door, call, size, call->dc_request_fds.df_count);
+    if (error == 0 && door->d_pending_count + door->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+        error = EAGAIN;
+    if (error == 0) {
+        door->d_async_reserved++;
+        reserved = true;
+    }
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    if (error != 0) goto fail;
+
+    if (batch != NULL)
+        error = door_ool_consumev_files(td, batch->ranges, batch->count,
+            call->dc_request_fds.df_files);
+    else
+        error = door_ool_consume_file(td, extended->disoo_source, extended->disoo_size,
+            &call->dc_request_fds.df_files[0]);
+    if (error != 0) goto fail;
+    /* Source is gone. From here no operation may return failure. A revoke
+     * following the accepted reservation discards delivery, not ownership. */
+    mtx_lock(&door->d_lock);
+    cap->spent = true;
+    cap->busy = false;
+    door_send_once_notify_locked(cap);
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    door_fd_bundle_move_sources(td, door, call, &call->dc_request_fds);
+    atomic_store_rel_int(&call->dc_request_ready, 1);
+    mtx_lock(&door->d_lock);
+    KASSERT(door->d_async_reserved != 0, ("OOL send reservation underflow"));
+    door->d_async_reserved--;
+    if (!door->d_revoked && !door->d_orphaning) {
+        do {
+            call->dc_id = door->d_next_call_id++;
+            if (door->d_next_call_id == 0) door->d_next_call_id = 1;
+        } while (door_call_check_id_locked(door, call->dc_id) != 0);
+        door_call_hold(call);
+        ds = door_call_dispatch_locked(door, call);
+        if (ds != NULL) door_server_wake_async_locked(ds);
+    }
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    door_call_local_drop(call);
+    return (0);
+fail:
+    mtx_lock(&door->d_lock);
+    if (reserved) door->d_async_reserved--;
+    cap->busy = false;
+    door_send_once_notify_locked(cap);
+    door_send_possible_notify_locked(door);
+    mtx_unlock(&door->d_lock);
+    door_call_local_drop(call);
+    return (error);
+}
+
+int
+door_send_once_ool_submit(struct door_send_once *cap, struct thread *td,
+    const struct door_ioc_send_once_ool *extended)
+{
+    return (door_send_once_ool_submit_impl(cap, td, extended, NULL));
+}
+
+/* The submit return reports admission only. Reserve completion delivery and
+ * request capacity/ID before VM mutation; after consume, only publish or schedule
+ * a terminal completion. Provisional ID membership is not receiver-visible. */
+static int
+door_async_call_ool_consume_impl(struct door *door, struct door *target,
+    const struct door_ioc_async_call_ool *extended,
+    const struct door_ool_batch *ool_batch, struct thread *td)
+{
+	const struct door_ioc_async_call *arg = &extended->diaco_message.diacd_call;
+	struct door_async_batch batch;
+	struct door_server_binding *ds;
+	struct door_call *call;
+	uint8_t *storage = NULL;
+	size_t capacity = 0, size;
+	uint32_t count = extended->diaco_message.diacd_count;
+	uint32_t ool_count = ool_batch != NULL ? ool_batch->count : 1;
+	bool request_reserved = false;
+	int error;
+
+	if (arg->diac_version != DOOR_ABI_VERSION ||
+	    (arg->diac_flags & ~DOOR_ASYNC_F_MASK) != 0 ||
+	    arg->diac_reserved != 0 || extended->diaco_message.diacd_reserved != 0 ||
+	    arg->diac_call_id == 0 ||
+	    (arg->diac_request_size != 0 && arg->diac_request_ptr == 0) ||
+	    (count != 0 && extended->diaco_message.diacd_desc_ptr == 0))
+		return (EINVAL);
+	if (arg->diac_request_size > DOOR_FORWARD_DATA_MAX ||
+	    extended->diaco_size > DOOR_OOL_DATA_MAX)
+		return (EMSGSIZE);
+	if (ool_count > DOOR_OOL_CONSUMEV_MAX || count > DOOR_ASYNC_DESC_MAX - ool_count)
+		return (E2BIG);
+	if ((door->d_attributes & DOOR_ONEWAY) != 0 ||
+	    (target->d_attributes & DOOR_ONEWAY) == 0 || target == door)
+		return (EINVAL);
+	size = (size_t)arg->diac_request_size;
+	mtx_lock(&target->d_lock);
+	if (target->d_revoked || target->d_orphaning)
+		error = EBADF;
+	else if (target->d_async_reserved >= DOOR_ASYNC_OUTSTANDING_MAX ||
+	    target->d_pending_count + target->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+		error = EAGAIN;
+	else {
+		target->d_async_reserved++;
+		error = 0;
+	}
+	door_send_possible_notify_locked(target);
+	mtx_unlock(&target->d_lock);
+	if (error != 0)
+		return (error);
+
+	call = size != 0 && size < DOOR_REQUEST_PAGE_THRESHOLD ?
+	    door_call_alloc_inline(size, &storage, &capacity) : door_call_alloc_fixed();
+	refcount_init(&call->dc_refs, 1);
+	call->dc_state = DOOR_CALL_PENDING;
+	call->dc_type = DOOR_CALL_RPC;
+	call->dc_oneway = call->dc_async = true;
+	call->dc_async_reply_desc = (arg->diac_flags & DOOR_ASYNC_F_REPLY_DESC) != 0;
+	call->dc_async_reserved = true;
+	call->dc_async_target = target;
+	door_hold(target);
+	TASK_INIT(&call->dc_async_task, 0, door_async_task, call);
+	call->dc_cred = crhold(td->td_ucred);
+	call->dc_pid = td->td_proc->p_pid;
+	if (size == 0)
+		error = 0;
+	else if (size >= DOOR_REQUEST_PAGE_THRESHOLD)
+		error = door_xfer_capture_request_snapshot(&call->dc_request, td,
+		    arg->diac_request_ptr, size);
+	else
+		error = door_xfer_capture_request_prealloc(&call->dc_request, td,
+		    arg->diac_request_ptr, size, storage, capacity);
+	if (error == 0)
+		error = door_fd_bundle_capture(td, extended->diaco_message.diacd_desc_ptr,
+		    count, -1, &call->dc_request_fds);
+	if (error != 0)
+		goto fail;
+	for (uint32_t i = 0; i < ool_count; i++)
+		door_fd_bundle_prepend_ool(&call->dc_request_fds);
+	mtx_lock(&door->d_lock);
+	if (door->d_revoked || door->d_orphaning)
+		error = EBADF;
+	else
+		error = door_request_limits_locked(door, call, size, call->dc_request_fds.df_count);
+	if (error == 0 && door->d_pending_count + door->d_async_reserved >=
+	    DOOR_ONEWAY_PENDING_MAX)
+		error = EAGAIN;
+	if (error == 0)
+		error = door_call_check_id_locked(door, arg->diac_call_id);
+	if (error == 0) {
+		door->d_async_reserved++;
+		request_reserved = true;
+		call->dc_id = arg->diac_call_id;
+		door_call_id_insert_locked(door, call);
+	}
+	door_send_possible_notify_locked(door);
+	mtx_unlock(&door->d_lock);
+	if (error != 0)
+		goto fail;
+
+	if (ool_batch != NULL)
+		error = door_ool_consumev_files(td, ool_batch->ranges,
+		    ool_count, call->dc_request_fds.df_files);
+	else
+		error = door_ool_consume_file(td, extended->diaco_source, extended->diaco_size,
+		    &call->dc_request_fds.df_files[0]);
+	if (error != 0)
+		goto fail;
+	/* Irrevocable admission. No failure or user copyout may follow. */
+	door_fd_bundle_move_sources(td, door, call, &call->dc_request_fds);
+	for (uint32_t n = 0; n < call->dc_request_fds.df_count; n++)
+		call->dc_request_fds.df_flags[n] &= ~DOOR_DESC_F_MOVE;
+	atomic_store_rel_int(&call->dc_request_ready, 1);
+	door_async_batch_init(&batch);
+	mtx_lock(&door->d_lock);
+	door->d_async_reserved--;
+	door_call_id_remove_locked(door, call);
+	if (door->d_revoked || door->d_orphaning) {
+		call->dc_state = DOOR_CALL_REVOKED;
+		call->dc_error = EBADF;
+		door_async_schedule_locked(door, call, EBADF, NULL, 0, &batch);
+	} else {
+		door_call_hold(call);
+		ds = door_call_dispatch_locked(door, call);
+		if (ds != NULL)
+			door_server_wake_async_locked(ds);
+	}
+	door_send_possible_notify_locked(door);
+	mtx_unlock(&door->d_lock);
+	door_async_batch_flush(&batch);
+	door_call_local_drop(call);
+	return (0);
+fail:
+	if (request_reserved) {
+		mtx_lock(&door->d_lock);
+		door->d_async_reserved--;
+		door_call_id_remove_locked(door, call);
+		door_send_possible_notify_locked(door);
+		mtx_unlock(&door->d_lock);
+	}
+	mtx_lock(&target->d_lock);
+	target->d_async_reserved--;
+	door_send_possible_notify_locked(target);
+	mtx_unlock(&target->d_lock);
+	call->dc_async_reserved = false;
+	door_call_local_drop(call);
+	return (error);
+}
+
+int
+door_async_call_ool_consume(struct door *door, struct door *target,
+    const struct door_ioc_async_call_ool *arg, struct thread *td)
+{
+    return (door_async_call_ool_consume_impl(door, target, arg, NULL, td));
+}
+
+int
+door_async_call_ool_consumev(struct door *door, struct door *target,
+    const struct door_ioc_async_call_oolv *arg, const struct door_ool_batch *batch,
+    struct thread *td)
+{
+    struct door_ioc_async_call_ool legacy = { .diaco_message = arg->diacov_message };
+
+    return (door_async_call_ool_consume_impl(door, target, &legacy, batch, td));
 }
 
 /*
@@ -2373,9 +6162,134 @@ drop_local:
 	return (error);
 }
 
+/* Joint MAKE/MOVE and synchronous CALL admission. Return with target lock
+ * held on success; never retain a dispatch binding across unlocked finish. */
+static int
+door_call_array_admit(struct door *door, struct door_call *call,
+    struct thread *td, struct door_call_consume *context,
+    struct door_server_binding **dispatch)
+{
+    struct door_cap_array_txn *txn;
+    struct door_server_binding *ds;
+    int error;
+
+    error = door_cap_array_prepare(td, context->source, (uint32_t)context->size,
+        door, &txn);
+    if (error != 0)
+        return (error);
+    door_fd_bundle_prepend_ool(&call->dc_request_fds);
+    call->dc_request_fds.df_files[0] = door_cap_array_txn_file(txn);
+    error = door_cap_array_guard_prepare(txn, door,
+        &call->dc_request_fds.df_receive_guard);
+    if (error != 0) {
+        door_cap_array_txn_drop(td, txn);
+        return (error);
+    }
+    call->dc_early_dispatch = true;
+    error = door_cap_array_txn_lock(td, txn);
+    if (error == 0) {
+        error = door_request_limits_locked(door, call, call->dc_request.dx_size, 1);
+        if (error == 0 && door->d_pending_count + door->d_async_reserved >=
+            DOOR_ONEWAY_PENDING_MAX)
+            error = EAGAIN;
+        if (error == 0) {
+            do {
+                call->dc_id = door->d_next_call_id++;
+                if (door->d_next_call_id == 0)
+                    door->d_next_call_id = 1;
+            } while (door_call_check_id_locked(door, call->dc_id) != 0);
+            door_cap_array_commit_locked(txn);
+            context->consumed = true; /* Admission marker, also on reply error. */
+            ds = door_call_dispatch_locked(door, call);
+            if (ds != NULL)
+                door_server_wake_async_locked(ds);
+        }
+        door_cap_array_txn_unlock(txn);
+    }
+    if (error != 0) {
+        door_cap_array_txn_drop(td, txn);
+        return (error);
+    }
+    door_cap_array_finish(td, txn);
+    door_cap_array_txn_drop(td, txn);
+    mtx_lock(&door->d_lock);
+    atomic_store_rel_int(&call->dc_request_ready, 1);
+    cv_broadcast(&call->dc_cv);
+    door_receiver_notify_locked(door);
+    *dispatch = NULL;
+    return (0);
+}
+
+/* Return with d_lock held only on successful publication. Reservation accepts
+ * policy/capacity, but VM failure still aborts with source and MOVE intact. */
+static int
+door_call_consume_admit(struct door *door, struct door_call *call,
+    struct thread *td, struct door_call_consume *consume,
+    struct door_server_binding **dispatch)
+{
+	uint32_t count;
+	int error;
+
+	if (consume->array_mode) {
+		return (door_call_array_admit(door, call, td, consume, dispatch));
+	}
+
+	count = consume->batch != NULL ? consume->batch->count : 1;
+	for (uint32_t i = 0; i < count; i++)
+		door_fd_bundle_prepend_ool(&call->dc_request_fds);
+	mtx_lock(&door->d_lock);
+	if (door->d_revoked || door->d_orphaning)
+		error = EBADF;
+	else
+		error = door_request_limits_locked(door, call, call->dc_request.dx_size,
+		    call->dc_request_fds.df_count);
+	if (error == 0 && door->d_pending_count + door->d_async_reserved >=
+	    DOOR_ONEWAY_PENDING_MAX)
+		error = EAGAIN;
+	if (error == 0)
+		door->d_async_reserved++;
+	door_send_possible_notify_locked(door);
+	mtx_unlock(&door->d_lock);
+	if (error != 0)
+		return (error);
+
+	if (consume->batch != NULL)
+		error = door_ool_consumev_files(td, consume->batch->ranges,
+		    count, call->dc_request_fds.df_files);
+	else
+		error = door_ool_consume_file(td, consume->source, consume->size,
+		    &call->dc_request_fds.df_files[0]);
+	if (error == 0) {
+		consume->consumed = true;
+		door_fd_bundle_move_sources(td, door, call, &call->dc_request_fds);
+		/* Commit exactly once, including when reply delivery later fails. */
+		for (uint32_t n = 0; n < call->dc_request_fds.df_count; n++)
+			call->dc_request_fds.df_flags[n] &= ~DOOR_DESC_F_MOVE;
+		atomic_store_rel_int(&call->dc_request_ready, 1);
+	}
+	mtx_lock(&door->d_lock);
+	KASSERT(door->d_async_reserved != 0, ("CALL OOL reservation underflow"));
+	door->d_async_reserved--;
+	if (error == 0 && (door->d_revoked || door->d_orphaning))
+		error = EBADF;
+	if (error != 0) {
+		door_send_possible_notify_locked(door);
+		mtx_unlock(&door->d_lock);
+		return (error);
+	}
+	do {
+		call->dc_id = door->d_next_call_id++;
+		if (door->d_next_call_id == 0)
+			door->d_next_call_id = 1;
+	} while (door_call_check_id_locked(door, call->dc_id) != 0);
+	*dispatch = door_call_dispatch_locked(door, call);
+	return (0);
+}
+
 static int
 door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
-    const struct door_ioc_shm_ref *shm_ref, bool scalar_fast, bool auto_map)
+    const struct door_ioc_shm_ref *shm_ref, bool scalar_fast, bool auto_map,
+    struct door_call_consume *consume)
 {
 	struct door_server_binding *dispatch_ds;
 	struct door_call *call;
@@ -2387,7 +6301,8 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 	bool early_dispatch, oneway, reply_mapped, simple_reply;
 	int error, wait_error, install_error;
 
-	if (door->d_completion_manual)
+	if (door->d_completion_manual ||
+	    (consume != NULL && (door->d_attributes & DOOR_ONEWAY) != 0))
 		return (EOPNOTSUPP);
 
 	if (arg->dic_version != DOOR_ABI_VERSION ||
@@ -2397,6 +6312,13 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 		return (EINVAL);
 	if (arg->dic_request_size > SIZE_MAX || arg->dic_reply_size > SIZE_MAX)
 		return (EOVERFLOW);
+
+	if (door->d_receive_manual) {
+		if (shm_ref != NULL && shm_ref->disr_region != 0)
+			return (ENOTSUP);
+		if (arg->dic_request_size > DOOR_FORWARD_DATA_MAX)
+			return (EMSGSIZE);
+	}
 
 	arg->dic_flags = 0;
 	reply_mapped = false;
@@ -2415,7 +6337,8 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 	 * Only descriptor/fd capture uses early dispatch.
 	 */
 	early_dispatch =
-	    !oneway && (arg->dic_send_desc_count != 0 || arg->dic_send_fd >= 0);
+	    consume == NULL && !oneway && !door->d_receive_manual &&
+	    (arg->dic_send_desc_count != 0 || arg->dic_send_fd >= 0);
 
 	dispatch_ds = NULL;
 	{
@@ -2424,6 +6347,9 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 
 		input_desc_count = door_input_desc_count(
 		    arg->dic_send_desc_count, arg->dic_send_fd);
+		if (consume != NULL)
+			input_desc_count += consume->batch != NULL ?
+			    consume->batch->count : 1;
 		hot_flags = atomic_load_acq_int(&door->d_hot_flags);
 
 		if (__predict_false(oneway && input_desc_count != 0))
@@ -2494,8 +6420,8 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 		if (arg->dic_request_size == 0) {
 			error = 0;
 		} else if (__predict_false(
-			       oneway && arg->dic_request_size >=
-					     DOOR_REQUEST_PAGE_THRESHOLD))
+			       (consume != NULL || oneway || door->d_receive_manual) &&
+			       arg->dic_request_size >= DOOR_REQUEST_PAGE_THRESHOLD))
 			error = door_xfer_capture_request_snapshot(
 			    &call->dc_request, td, arg->dic_request_ptr,
 			    (size_t)arg->dic_request_size);
@@ -2506,6 +6432,14 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 			    request_storage_capacity);
 		if (error != 0)
 			goto early_drop;
+		if (consume != NULL) {
+			error = door_call_consume_admit(door, call, td, consume,
+			    &dispatch_ds);
+			if (error != 0)
+				goto early_drop;
+			arg->dic_call_id = call->dc_id;
+			goto wait_reply;
+		}
 		atomic_store_rel_int(&call->dc_request_ready, 1);
 
 		mtx_lock(&door->d_lock);
@@ -2513,12 +6447,12 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 			error = EBADF;
 			goto unlock_drop;
 		}
-		error = door_check_limits_locked(door,
+		error = door_request_limits_locked(door, call,
 		    (size_t)arg->dic_request_size,
 		    call->dc_request_fds.df_count);
 		if (error != 0)
 			goto unlock_drop;
-		if (oneway &&
+		if ((oneway || door->d_receive_manual) &&
 		    door->d_pending_count + door->d_async_reserved >=
 		    DOOR_ONEWAY_PENDING_MAX) {
 			error = EAGAIN;
@@ -2602,7 +6536,7 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 		if (error == 0 && door->d_revoked)
 			error = EBADF;
 		if (error == 0)
-			error = door_check_limits_locked(door,
+			error = door_request_limits_locked(door, call,
 			    (size_t)arg->dic_request_size,
 			    call->dc_request_fds.df_count);
 		if (error != 0) {
@@ -2618,7 +6552,14 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 		dispatch_ds = NULL;
 	}
 
+wait_reply:
+
 	for (;;) {
+		if (call->dc_forward_detached) {
+			door_forward_reply_wait_locked(door, call,
+			    (door->d_attributes & DOOR_NO_CANCEL) == 0);
+			break;
+		}
 		if (call->dc_state == DOOR_CALL_DONE ||
 		    call->dc_state == DOOR_CALL_CANCELLED ||
 		    call->dc_state == DOOR_CALL_REVOKED)
@@ -2626,11 +6567,24 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 		wait_error = door_call_wait_client_locked(door, call, td,
 		    (door->d_attributes & DOOR_NO_CANCEL) == 0, dispatch_ds);
 		dispatch_ds = NULL;
+		if (call->dc_forward_detached) {
+			if (wait_error != 0)
+				(void)door_forward_reply_cancel(
+				    call->dc_forward_reply, EINTR);
+			continue;
+		}
 		if (wait_error == 0) {
 			wait_error = door_call_postwake_ast_locked(door, call,
 			    td, (door->d_attributes & DOOR_NO_CANCEL) == 0);
 			if (wait_error == 0)
 				continue;
+		}
+		/* AST processing may have dropped d_lock while a relay committed
+		 * a forward. Close and consume that registration before CALL can
+		 * unwind; otherwise its client/CV pointers would outlive this frame. */
+		if (call->dc_forward_detached) {
+			(void)door_forward_reply_cancel(call->dc_forward_reply, EINTR);
+			continue;
 		}
 		error = EINTR;
 		(void)door_cancel_call_locked(door, call, EINTR, NULL);
@@ -2667,13 +6621,18 @@ door_call(struct door *door, struct door_ioc_call *arg, struct thread *td,
 		}
 	}
 
+	if (error == 0 && consume != NULL)
+		error = copyout(arg, (void *)(uintptr_t)consume->result_ptr,
+		    sizeof(*arg));
+
 	if (error == 0 && call->dc_reply.dx_size != 0)
 		error =
 		    door_xfer_copyout(&call->dc_reply, td, arg->dic_reply_ptr);
 	install_error = error;
 	if (install_error == 0 && call->dc_reply_fds.df_count != 0)
-		install_error = door_fd_bundle_install(td, &call->dc_reply_fds,
-		    arg->dic_recv_desc_ptr, desc_capacity, &arg->dic_recv_fd);
+		install_error = door_fd_bundle_install_flags(td, &call->dc_reply_fds,
+		    arg->dic_recv_desc_ptr, desc_capacity, &arg->dic_recv_fd,
+		    call->dc_reply_admitted ? O_CLOEXEC : 0);
 
 	/*
 	 * BUFFER/NONE replies without descriptors have no server-side install
@@ -2750,7 +6709,7 @@ door_call_scalar(struct door *door, struct thread *td, uint64_t request_ptr,
 	call.dic_recv_desc_ptr = recv_desc_ptr;
 	call.dic_recv_desc_count = DOOR_FAST_CALL_DESC_CAP;
 
-	error = door_call(door, &call, td, NULL, true, auto_map);
+	error = door_call(door, &call, td, NULL, true, auto_map, NULL);
 	if (error != 0)
 		return (error);
 	if (call.dic_reply_size > DOOR_FAST_CALL_REPLY_MASK ||
@@ -2885,6 +6844,19 @@ door_server_discard_cancelled_locked(
 	return (true);
 }
 
+/* Capacity refusal must remain one locked dequeue/requeue transaction.
+ * Test export gates may release d_lock only for a request that fits; otherwise
+ * observers could see a temporary request slot that never became available. */
+static __inline bool
+door_server_request_fits(const struct door_call *call, size_t capacity,
+    uint64_t desc_ptr, uint32_t desc_capacity)
+{
+    return (call->dc_request.dx_size <= capacity &&
+        (call->dc_request_fds.df_count == 0 ||
+        (desc_ptr != 0 ? call->dc_request_fds.df_count <= desc_capacity :
+        call->dc_request_fds.df_count <= 1)));
+}
+
 /*
  * Requeue an undelivered request for an undersized receive buffer. Later
  * export/copyout/descriptor-install errors retain the assignment for the
@@ -2932,6 +6904,76 @@ door_return_clear_request(struct door_ioc_return *arg)
 	bzero(&arg->dir_cred, sizeof(arg->dir_cred));
 }
 
+/* Only the binding's own RETURN removes it. A completed old reply stays
+ * successful; EXIT retires the worker without exporting another invocation. */
+static bool
+door_server_retire_epoch_locked(struct door *door, struct door_server_binding *ds,
+    struct door_ioc_return *arg, bool *binding_drop)
+{
+    mtx_assert(&door->d_lock, MA_OWNED);
+    if (ds->ds_receive_epoch == door->d_receive_epoch)
+        return (false);
+    KASSERT(ds->ds_call == NULL, ("transferred callback retains an assignment"));
+    *binding_drop = door_server_remove_locked(door, ds);
+    door_return_clear_request(arg);
+    arg->dir_flags = (arg->dir_flags & DOOR_RETURN_F_COMPLETED) | DOOR_RETURN_F_EXIT;
+    return (true);
+}
+
+/* Resource-bearing native-forward replies use the same independent reply
+ * transaction as detached replies. No intermediate endpoint is used for final
+ * FD installation, and no collector needs to run before MOVE can finish. */
+static int
+door_return_forward_resources_locked(struct door *door,
+    struct door_server_binding *ds, struct door_call *call,
+    struct door_ioc_return *arg, int status, uint8_t *data, size_t size,
+    struct door_fd_bundle *fds)
+{
+    bool active;
+    int error;
+
+    mtx_assert(&door->d_lock, MA_OWNED);
+    active = call->dc_state == DOOR_CALL_ACTIVE;
+    if (active || call->dc_state == DOOR_CALL_CANCELLED) {
+        TAILQ_REMOVE(&door->d_active, call, dc_link);
+        door_call_id_remove_locked(door, call);
+        door->d_active_count--;
+    }
+    ds->ds_call = NULL;
+    call->dc_server_td = NULL;
+    if (active)
+        call->dc_state = DOOR_CALL_DONE;
+    door_server_set_waiting_locked(door, ds, false);
+    arg->dir_flags = DOOR_RETURN_F_COMPLETED | DOOR_RETURN_F_REWAIT;
+    door_return_clear_request(arg);
+    mtx_unlock(&door->d_lock);
+
+    if (active) {
+        if (status != 0) {
+            door_fd_bundle_drop(fds, curthread);
+            free(data, M_DOORFS);
+            data = NULL;
+            size = 0;
+        }
+        error = door_reply_publish_fds(call->dc_forward_reply, curthread,
+            NULL, status, &data, size, fds);
+        if (error != 0 && error != EALREADY) {
+            /* A failed final RETURN still completes the RPC with that error.
+             * None of the rejected source MOVE descriptors were consumed. */
+            door_fd_bundle_drop(fds, curthread);
+            free(data, M_DOORFS);
+            data = NULL;
+            (void)door_reply_publish_fds(call->dc_forward_reply, curthread,
+                NULL, error, &data, 0, fds);
+        }
+    }
+    door_fd_bundle_drop(fds, curthread);
+    free(data, M_DOORFS);
+    door_call_drop(call); /* server */
+    door_call_drop(call); /* local pin from async RETURN */
+    return (0);
+}
+
 /*
  * Complete a deferred RPC.  Enter with d_lock held and return unlocked,
  * including errors.  Keep copyin, taskqueue state and their stack frame out
@@ -2948,7 +6990,7 @@ door_return_async_locked(struct door *door, struct door_server_binding *ds,
 	uint8_t *data;
 	size_t size;
 	int status;
-	bool descriptor_reply;
+	bool descriptor_reply, forward_resources;
 
 	mtx_assert(&door->d_lock, MA_OWNED);
 	door_async_batch_init(&batch);
@@ -2959,8 +7001,11 @@ door_return_async_locked(struct door *door, struct door_server_binding *ds,
 	data = NULL;
 	bzero(&fds, sizeof(fds));
 	descriptor_reply = false;
+	forward_resources = call->dc_forward_reply != NULL &&
+	    !call->dc_forward_detached &&
+	    (arg->dir_reply_desc_count != 0 || arg->dir_reply_fd >= 0);
 	if ((arg->dir_reply_desc_count != 0 || arg->dir_reply_fd >= 0) &&
-	    !call->dc_async_reply_desc)
+	    !call->dc_async_reply_desc && !forward_resources)
 		status = ENOTSUP;
 	else if (size > DOOR_ASYNC_REPLY_MAX)
 		status = EMSGSIZE;
@@ -2992,6 +7037,14 @@ door_return_async_locked(struct door *door, struct door_server_binding *ds,
 		door_call_drop(call);
 		return (EBADF);
 	}
+    if (status == 0 && call->dc_state == DOOR_CALL_ACTIVE) {
+        status = door_bound_resource_guard_locked(door, call, &fds);
+        if (status == ENOMEM)
+            status = ENOBUFS; /* Legacy rejected-reply recovery contract. */
+    }
+	if (forward_resources)
+		return (door_return_forward_resources_locked(door, ds, call, arg,
+		    status, data, size, &fds));
 	if (call->dc_state == DOOR_CALL_ACTIVE) {
 		TAILQ_REMOVE(&door->d_active, call, dc_link);
 		door_call_id_remove_locked(door, call);
@@ -3000,6 +7053,7 @@ door_return_async_locked(struct door *door, struct door_server_binding *ds,
 		call->dc_error = status;
 		if (status == 0 && fds.df_count != 0) {
 			call->dc_reply_fds = fds;
+            door_gc_bundle_publish(call->dc_reply_fds.df_gc);
 			bzero(&fds, sizeof(fds));
 			call->dc_async_source = door;
 			door_hold(door);
@@ -3019,12 +7073,18 @@ door_return_async_locked(struct door *door, struct door_server_binding *ds,
 	}
 	ds->ds_call = NULL;
 	call->dc_server_td = NULL;
+	/* This completion returns REWAIT instead of fusing the next receive.
+	 * The worker is runnable, but must not accept a direct assignment before
+	 * it re-enters RETURN with call_id == 0. Otherwise that receive-only
+	 * invocation mistakes the newly assigned call for a reply and fails its
+	 * call-id check. New requests remain pending until next_request publishes
+	 * the worker as waiting under d_lock. */
 	door_server_set_waiting_locked(door, ds, false);
 	arg->dir_flags = DOOR_RETURN_F_COMPLETED |
 	    DOOR_RETURN_F_REWAIT;
 	door_return_clear_request(arg);
 	mtx_unlock(&door->d_lock);
-	door_async_batch_flush(&batch);
+	door_async_batch_complete_forward(&batch);
 	if (descriptor_reply) {
 		mtx_lock(&door->d_lock);
 		while (!call->dc_reply_install_done)
@@ -3110,9 +7170,16 @@ door_return(struct door *door, struct door_ioc_return *arg, struct thread *td,
 		ds = door_server_find_locked(door, td);
 	}
 	if (ds == NULL) {
+		door_send_possible_notify_locked(door);
 		mtx_unlock(&door->d_lock);
 		return (EPERM);
 	}
+
+    if (door_server_retire_epoch_locked(door, ds, arg, &binding_drop)) {
+        call = NULL;
+        error = 0;
+        goto unlock;
+    }
 
 	/*
 	 * Revoke/cancel may race with direct dispatch to a worker which was
@@ -3163,6 +7230,7 @@ door_return(struct door *door, struct door_ioc_return *arg, struct thread *td,
 			      arg->dir_reply_desc_count == 0;
 
 		if (call->dc_oneway && !empty_reply) {
+			door_send_possible_notify_locked(door);
 			mtx_unlock(&door->d_lock);
 			return (EINVAL);
 		}
@@ -3256,6 +7324,7 @@ door_return(struct door *door, struct door_ioc_return *arg, struct thread *td,
 						arg->dir_flags |= DOOR_RETURN_F_REWAIT;
 					}
 
+					door_send_possible_notify_locked(door);
 					mtx_unlock(&door->d_lock);
 					if (binding_drop)
 						door_server_binding_drop(ds);
@@ -3357,12 +7426,14 @@ door_return(struct door *door, struct door_ioc_return *arg, struct thread *td,
 			door_call_wake_client_locked(
 			    call, DOOR_SHUTTLE_F_REPLY);
 		}
+		door_send_possible_notify_locked(door);
 		mtx_unlock(&door->d_lock);
 		door_reply_cache_drop(reply_cache);
 		reply_cache = NULL;
 		door_call_drop(call); /* server reference */
 		return (error);
 	}
+	door_send_possible_notify_locked(door);
 	mtx_unlock(&door->d_lock);
 	if (error != 0) {
 		door_reply_cache_drop(reply_cache);
@@ -3415,6 +7486,33 @@ door_return(struct door *door, struct door_ioc_return *arg, struct thread *td,
 			error = EINVAL;
 			goto unlock;
 		}
+        if (call->dc_state == DOOR_CALL_ACTIVE) {
+            error = door_bound_resource_guard_locked(door, call, &reply_fds);
+            if (error != 0) {
+                if (error == ENOMEM)
+                    error = ENOBUFS;
+                /* Legacy RETURN completes a rejected reply with an RPC error,
+                 * as for descriptor policy failure. Acceptance-only RETURN
+                 * APIs instead retain binding and allow a caller retry. */
+                TAILQ_REMOVE(&door->d_active, call, dc_link);
+                door_call_id_remove_locked(door, call);
+                door->d_active_count--;
+                ds->ds_call = NULL;
+                call->dc_server_td = NULL;
+                call->dc_error = error;
+                call->dc_state = DOOR_CALL_DONE;
+                door_call_wake_client_locked(call, DOOR_SHUTTLE_F_REPLY);
+                door_server_set_waiting_locked(door, ds, false);
+                arg->dir_flags = DOOR_RETURN_F_COMPLETED | DOOR_RETURN_F_REWAIT;
+                door_return_clear_request(arg);
+                door_send_possible_notify_locked(door);
+                mtx_unlock(&door->d_lock);
+                door_fd_bundle_drop(&reply_fds, td);
+                door_xfer_destroy(&reply);
+                door_call_drop(call); /* server reference */
+                return (error);
+            }
+        }
 		completed_cancelled = (call->dc_state == DOOR_CALL_CANCELLED ||
 				       call->dc_state == DOOR_CALL_REVOKED);
 		if (call->dc_state == DOOR_CALL_ACTIVE ||
@@ -3496,6 +7594,7 @@ door_return(struct door *door, struct door_ioc_return *arg, struct thread *td,
 						 * the descriptor bundle alive while the source is
 						 * removed.
 						 */
+						door_send_possible_notify_locked(door);
 						mtx_unlock(&door->d_lock);
 #ifdef DOORFS_TEST
 						door_test_gate(DOOR_TEST_REPLY_MOVE_CLOSE);
@@ -3549,8 +7648,14 @@ door_return(struct door *door, struct door_ioc_return *arg, struct thread *td,
 	}
 
 next_request:
-	while (ds->ds_call == NULL && TAILQ_EMPTY(&door->d_pending) &&
-	       !door->d_revoked) {
+    if (door_server_retire_epoch_locked(door, ds, arg, &binding_drop)) {
+        call = NULL;
+        error = 0;
+        goto unlock;
+    }
+	while (ds->ds_call == NULL &&
+        (TAILQ_EMPTY(&door->d_pending) || door->d_callback_paused) &&
+        ds->ds_receive_epoch == door->d_receive_epoch && !door->d_revoked) {
 		/*
 		 * Idempotent for the early-available path.  If a client reserved
 		 * this worker during reply_install_done, ds_call is already non-NULL
@@ -3617,6 +7722,11 @@ next_request:
 		goto unlock;
 	}
 
+    if (door_server_retire_epoch_locked(door, ds, arg, &binding_drop)) {
+        call = NULL;
+        error = 0;
+        goto unlock;
+    }
 	if (ds->ds_call != NULL) {
 		call = ds->ds_call;
 		KASSERT(call->dc_server_td == td,
@@ -3636,10 +7746,17 @@ next_request:
 		door_call_wake_client_locked(call, DOOR_SHUTTLE_F_DISPATCH);
 	}
 
+	if (call->dc_type == DOOR_CALL_RPC &&
+	    __predict_false(call->dc_early_dispatch))
+		door_server_wait_request_ready_locked(door, call);
+
 #ifdef DOORFS_TEST
-	if (call->dc_type == DOOR_CALL_RPC) {
+	if (call->dc_type == DOOR_CALL_RPC &&
+        door_server_request_fits(call, capacity, arg->dir_request_desc_ptr,
+            desc_capacity)) {
 		bool still_assigned;
 		door_call_hold(call);
+		door_send_possible_notify_locked(door);
 		mtx_unlock(&door->d_lock);
 		door_test_gate(DOOR_TEST_EXPORT);
 		mtx_lock(&door->d_lock);
@@ -3651,9 +7768,6 @@ next_request:
 		}
 	}
 #endif
-	if (call->dc_type == DOOR_CALL_RPC &&
-	    __predict_false(call->dc_early_dispatch))
-		door_server_wait_request_ready_locked(door, call);
 	if (door_server_discard_cancelled_locked(door, ds, call)) {
 		call = NULL;
 		goto next_request;
@@ -3695,12 +7809,8 @@ next_request:
 	} else if ((input_flags & DOOR_RETURN_F_CRED_LAZY) == 0) {
 		door_export_cred(call, &arg->dir_cred);
 	}
-	if (request_size > capacity ||
-	    (call->dc_request_fds.df_count != 0 &&
-	    ((arg->dir_request_desc_ptr != 0 &&
-		 call->dc_request_fds.df_count > desc_capacity) ||
-		(arg->dir_request_desc_ptr == 0 &&
-		    call->dc_request_fds.df_count > 1)))) {
+	if (!door_server_request_fits(call, capacity, arg->dir_request_desc_ptr,
+        desc_capacity)) {
 		door_server_requeue_undelivered_locked(door, ds, call);
 		call = NULL;
 		if (resizable) {
@@ -3734,6 +7844,7 @@ next_request:
 	error = 0;
 
 unlock:
+	door_send_possible_notify_locked(door);
 	mtx_unlock(&door->d_lock);
 
 	/*
@@ -3772,9 +7883,12 @@ unlock:
 		    &call->dc_request, td, arg->dir_request_ptr);
 	}
 	if (error == 0 && call != NULL && call->dc_request_fds.df_count != 0) {
+		/* A native-forward child imports independent capabilities. Keep
+		 * them out of a later exec; ordinary CALL keeps its legacy policy. */
 		error = door_fd_bundle_install(td, &call->dc_request_fds,
 		    arg->dir_request_desc_ptr, desc_capacity,
-		    &arg->dir_request_fd);
+		    &arg->dir_request_fd,
+		    call->dc_forward_reply != NULL ? O_CLOEXEC : 0);
 	}
 	if (reply_initialized && reply.dx_mode != DOOR_XFER_NONE)
 		door_xfer_destroy(&reply);
@@ -3821,8 +7935,10 @@ door_thread_cleanup_binding(struct door_server_binding *ds, struct thread *td)
 		if (call->dc_state == DOOR_CALL_ACTIVE) {
 			/*
 			 * Isolated thread disappearance keeps ECONNRESET semantics.
-			 * Owner-process exit has already run door_revoke(), so those
-			 * calls arrive here as DOOR_CALL_REVOKED with EBADF published.
+			 * Owner exit without backup has already run door_revoke(),
+			 * so those calls arrive as REVOKED with EBADF published.
+             * Callback backup preserves only the pending queue: an ACTIVE
+             * dying-worker call follows ECONNRESET here and is never replayed.
 			 */
 			call->dc_error = ECONNRESET;
 			call->dc_state = DOOR_CALL_DONE;
@@ -3882,9 +7998,48 @@ door_thread_cleanup_all(struct thread *td)
  */
 
 int
+door_call_cap_array(struct door *door, struct door_ioc_call_cap_array *arg,
+    struct thread *td, uint64_t result_ptr, bool *admitted)
+{
+    struct door_call_consume context = { .source = arg->dicac_entries,
+        .size = arg->dicac_count, .result_ptr = result_ptr, .array_mode = true };
+    int error;
+
+    error = door_call(door, &arg->dicac_call, td, NULL, false, true, &context);
+    *admitted = context.consumed;
+    return (error);
+}
+
+int
+door_call_ool_consumev(struct door *door, struct door_ioc_call_oolv *arg,
+    const struct door_ool_batch *batch, struct thread *td, uint64_t result_ptr,
+    bool *consumed)
+{
+    struct door_call_consume consume = { .batch = batch, .result_ptr = result_ptr };
+    int error;
+
+    error = door_call(door, &arg->dicov_call, td, NULL, false, true, &consume);
+    *consumed = consume.consumed;
+    return (error);
+}
+
+int
+door_call_ool_consume(struct door *door, struct door_ioc_call_ool *arg,
+    struct thread *td, uint64_t result_ptr, bool *consumed)
+{
+	struct door_call_consume consume = { .source = arg->dico_source,
+	    .size = arg->dico_size, .result_ptr = result_ptr };
+	int error;
+
+	error = door_call(door, &arg->dico_call, td, NULL, false, true, &consume);
+	*consumed = consume.consumed;
+	return (error);
+}
+
+int
 door_call_full(struct door *door, struct door_ioc_call *arg, struct thread *td)
 {
-	return (door_call(door, arg, td, NULL, false, true));
+	return (door_call(door, arg, td, NULL, false, true, NULL));
 }
 
 int
@@ -3895,7 +8050,7 @@ door_call_shm(
 	    arg->dics_uniquifier != door->d_uniquifier)
 		return (EXDEV);
 	return (door_call(
-	    door, &arg->dics_call, td, &arg->dics_shm, false, true));
+	    door, &arg->dics_call, td, &arg->dics_shm, false, true, NULL));
 }
 
 int

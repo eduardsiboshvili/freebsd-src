@@ -19,6 +19,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "door_raw.h"
+#include "door_test_probe.h"
 #include "shm_cleanup.h"
 
 static int probe;
@@ -31,8 +32,7 @@ metadata(atf_tc_t *tc)
 static void
 probe_open(void)
 {
-    probe = open("/dev/door_test", O_RDWR | O_CLOEXEC);
-    ATF_REQUIRE_MSG(probe >= 0, "Build DOORFS_TEST kernel before running this suite");
+    probe = test_doorfs_probe_open();
 }
 static void
 drain(void)

@@ -75,11 +75,18 @@ door_fast_call_kernel(int fd, struct door_ioc_call *call)
     return (0);
 }
 
-int
-door_call(int fd, door_arg_t *arg)
+static int
+door_call_impl_batch(int fd, door_arg_t *arg, void *source, size_t source_size,
+    int *consumed, const door_cap_array_entry_t *entries, uint_t entry_count,
+    bool array_call, const struct door_ool_range *ranges, uint_t range_count,
+    bool batch_call)
 {
     door_arg_t empty_arg;
+    struct door_ioc_call_ool extended;
+    struct door_ioc_call_oolv batch;
+    struct door_ioc_call_cap_array array;
     struct door_ioc_call call;
+    int64_t status;
     struct door_kdesc recv_stack[LIBDOOR_CALL_DESC_CAP];
     struct door_kdesc *send_desc, *recv_desc, *recv_heap;
     door_desc_t *public_desc;
@@ -157,7 +164,52 @@ door_call(int fd, door_arg_t *arg)
     call.dic_recv_desc_ptr = (uint64_t)(uintptr_t)recv_desc;
     call.dic_recv_desc_count = recv_capacity;
 
-    if ((send_count == 0 ? door_fast_call_kernel(fd, &call) :
+    if (batch_call) {
+        memset(&batch, 0, sizeof(batch));
+        batch.dicov_call = call;
+        batch.dicov_ranges = (uintptr_t)ranges;
+        batch.dicov_count = range_count;
+        status = __door_syscall(DOOR_SC_CALL_OOL_CONSUMEV, fd,
+            (long)(uintptr_t)&batch, 0, 0, 0);
+        if (status == -1)
+            goto fail;
+        *consumed = (status & DOOR_CALL_CONSUMED) != 0;
+        if ((status & DOOR_CALL_STATUS_MASK) != 0) {
+            errno = status & DOOR_CALL_STATUS_MASK;
+            goto fail;
+        }
+        call = batch.dicov_call;
+    } else if (array_call) {
+        memset(&array, 0, sizeof(array));
+        array.dicac_call = call;
+        array.dicac_entries = (uintptr_t)entries;
+        array.dicac_count = entry_count;
+        status = __door_syscall(DOOR_SC_CALL_CAP_ARRAY, fd,
+            (long)(uintptr_t)&array, 0, 0, 0);
+        if (status == -1)
+            goto fail;
+        *consumed = (status & DOOR_CALL_ADMITTED) != 0;
+        if ((status & DOOR_CALL_STATUS_MASK) != 0) {
+            errno = status & DOOR_CALL_STATUS_MASK;
+            goto fail;
+        }
+        call = array.dicac_call;
+    } else if (consumed != NULL) {
+        memset(&extended, 0, sizeof(extended));
+        extended.dico_call = call;
+        extended.dico_source = (uintptr_t)source;
+        extended.dico_size = source_size;
+        status = __door_syscall(DOOR_SC_CALL_OOL_CONSUME, fd,
+            (long)(uintptr_t)&extended, 0, 0, 0);
+        if (status == -1)
+            goto fail;
+        *consumed = (status & DOOR_CALL_CONSUMED) != 0;
+        if ((status & DOOR_CALL_STATUS_MASK) != 0) {
+            errno = status & DOOR_CALL_STATUS_MASK;
+            goto fail;
+        }
+        call = extended.dico_call;
+    } else if ((send_count == 0 ? door_fast_call_kernel(fd, &call) :
         door_call_kernel(fd, &call)) == -1)
         goto fail;
 
@@ -224,4 +276,123 @@ fail:
     free(send_desc);
     free(recv_heap);
     return (-1);
+}
+
+static int
+door_call_impl(int fd, door_arg_t *arg, void *source, size_t source_size,
+    int *consumed, const door_cap_array_entry_t *entries, uint_t entry_count,
+    bool array_call)
+{
+    return (door_call_impl_batch(fd, arg, source, source_size, consumed,
+        entries, entry_count, array_call, NULL, 0, false));
+}
+
+int
+door_call(int fd, door_arg_t *arg)
+{
+    return (door_call_impl(fd, arg, NULL, 0, NULL, NULL, 0, false));
+}
+
+int
+door_call_ool_consume(int fd, door_arg_t *arg, void *source, size_t size,
+    int *consumed)
+{
+    uintptr_t start = (uintptr_t)source;
+    if (consumed == NULL) { errno = EINVAL; return (-1); }
+    if (size != 0 && start <= UINTPTR_MAX - size &&
+        (uintptr_t)consumed < start + size &&
+        (uintptr_t)consumed + sizeof(*consumed) > start) {
+        errno = EINVAL; return (-1);
+    }
+    *consumed = 0;
+    if (arg == NULL || (size != 0 && source == NULL) ||
+        start > UINTPTR_MAX - size ||
+        (size != 0 && ((uintptr_t)arg < start + size &&
+        (uintptr_t)arg + sizeof(*arg) > start))) {
+        errno = EINVAL; return (-1);
+    }
+    if (size > DOOR_OOL_MAX_SIZE) { errno = EMSGSIZE; return (-1); }
+    return (door_call_impl(fd, arg, source, size, consumed, NULL, 0, false));
+}
+
+/* Output storage must not overwrite metadata, the input table or arg itself. */
+static bool
+door_call_array_overlap(uintptr_t output, uintptr_t input, size_t size)
+{
+    return (size != 0 && (input > UINTPTR_MAX - size ||
+        (output < input + size && input < output + sizeof(int))));
+}
+
+int
+door_call_cap_array(int fd, door_arg_t *arg,
+    const door_cap_array_entry_t *entries, uint_t count, int *admitted)
+{
+    uintptr_t output = (uintptr_t)admitted;
+
+    if (admitted == NULL || output > UINTPTR_MAX - sizeof(*admitted) ||
+        (arg != NULL && door_call_array_overlap(output, (uintptr_t)arg, sizeof(*arg))) ||
+        (count <= DOOR_CAP_ARRAY_MAX && door_call_array_overlap(output,
+        (uintptr_t)entries, (size_t)count * sizeof(*entries))) ||
+        (arg != NULL && door_call_array_overlap(output,
+        (uintptr_t)arg->data_ptr, arg->data_size))) {
+        errno = EINVAL;
+        return (-1);
+    }
+    *admitted = 0;
+    if (arg == NULL || arg->desc_num != 0 || (count == 0) != (entries == NULL)) {
+        errno = EINVAL;
+        return (-1);
+    }
+    if (count > DOOR_CAP_ARRAY_MAX) {
+        errno = E2BIG;
+        return (-1);
+    }
+    if (arg->data_size > DOOR_FORWARD_DATA_MAX) {
+        errno = EMSGSIZE;
+        return (-1);
+    }
+    return (door_call_impl(fd, arg, NULL, 0, admitted, entries, count, true));
+}
+
+/* Snapshot the input vector before initializing output or entering the kernel. */
+int
+door_call_ool_consumev(int fd, door_arg_t *arg,
+    const door_ool_source_t *sources, uint_t count, int *consumed)
+{
+    struct door_ool_range ranges[DOOR_OOL_CONSUMEV_MAX];
+    uintptr_t output = (uintptr_t)consumed;
+
+    if (consumed == NULL || output > UINTPTR_MAX - sizeof(*consumed) ||
+        (arg != NULL && door_call_array_overlap(output, (uintptr_t)arg, sizeof(*arg))) ||
+        (count <= DOOR_OOL_CONSUMEV_MAX && door_call_array_overlap(output,
+        (uintptr_t)sources, (size_t)count * sizeof(*sources))) ||
+        (arg != NULL && door_call_array_overlap(output,
+        (uintptr_t)arg->data_ptr, arg->data_size))) {
+        errno = EINVAL;
+        return (-1);
+    }
+    if (count > DOOR_OOL_CONSUMEV_MAX) {
+        *consumed = 0; errno = E2BIG; return (-1);
+    }
+    if (count != 0 && sources == NULL) {
+        *consumed = 0; errno = EINVAL; return (-1);
+    }
+    for (uint_t i = 0; i < count; i++) {
+        uintptr_t start = (uintptr_t)sources[i].dos_addr;
+        size_t size = sources[i].dos_size;
+        ranges[i] = (struct door_ool_range){ start, size };
+        if (size != 0 && (start > UINTPTR_MAX - size ||
+            door_call_array_overlap(output, start, size) ||
+            (arg != NULL && ((uintptr_t)arg > UINTPTR_MAX - sizeof(*arg) ||
+            ((uintptr_t)arg < start + size && start < (uintptr_t)arg + sizeof(*arg)))))) {
+            errno = EINVAL;
+            return (-1);
+        }
+    }
+    *consumed = 0;
+    if (arg == NULL || (count != 0 && arg->desc_num > DOOR_RECEIVE_MAX_DESC - count)) {
+        errno = arg == NULL ? EINVAL : E2BIG; return (-1);
+    }
+    return (door_call_impl_batch(fd, arg, NULL, 0, consumed, NULL, 0,
+        false, ranges, count, true));
 }

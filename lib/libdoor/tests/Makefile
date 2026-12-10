@@ -30,12 +30,14 @@ TESTS_SUBDIRS=	abi \
 	mass_stress \
 	mixed_payload \
 	persistent_shm \
+	phases \
 	pool_lifecycle \
 	process_control \
 	race_hardening \
 	recursive \
 	resource_limits \
 	oneway \
+	ool \
 	shared_memory \
 	shm_view \
 	shm_pair \
@@ -45,8 +47,9 @@ TESTS_SUBDIRS=	abi \
 	worker_hardening \
 	xcreate
 
-.if defined(WITH_DOOR_TESTS) && ${WITH_DOOR_TESTS} == "yes"
-TESTS_SUBDIRS+=	phases
-.endif
-
 .include <bsd.test.mk>
+
+# Refresh the installed suite manifest when the directory list changes.
+.if target(Kyuafile)
+Kyuafile: ${.CURDIR}/Makefile
+.endif

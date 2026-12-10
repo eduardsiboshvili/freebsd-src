@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 #include "door_raw.h"
+#include "door_test_probe.h"
 #include <door.h>
 #include <stdbool.h>
 #include <pthread.h>
@@ -129,11 +130,9 @@ ATF_TC_BODY(raw_worker_exit_returns_reservation, tc)
     ATF_REQUIRE(door_revoke(completion) == 0);
     close(request); close(completion);
 }
-#ifdef DOOR_TESTS
 #include <sys/ioctl.h>
 #include <sys/door_test.h>
 #include <fcntl.h>
-#endif
 struct raw_race {
     pthread_barrier_t start;
     int request, completion, cancel_result, cancel_error, revoke_result;
@@ -188,9 +187,6 @@ raw_pending(int fd)
 static void
 run_raw_race(int probe)
 {
-#ifndef DOOR_TESTS
-    (void)probe;
-#endif
     for (unsigned iteration = 0; iteration < 100; iteration++) {
         struct raw_race f;
         struct door_ioc_return_shm r;
@@ -214,14 +210,12 @@ run_raw_race(int probe)
         ATF_REQUIRE(f.cancel_result == 0 || (f.cancel_result == -1 &&
             (f.cancel_error == ESRCH || f.cancel_error == EALREADY ||
              f.cancel_error == EBADF)));
-#ifdef DOOR_TESTS
         /* Participants have exited; no new publication can be scheduled by
          * them. Drain includes jobs selected before their post-unlock enqueue. */
         if (probe >= 0) {
             ATF_REQUIRE(ioctl(probe, DOOR_TEST_DRAIN) == 0);
             ATF_REQUIRE_EQ(raw_pending(f.completion), 1);
         }
-#endif
         /* Completion taskqueue may run after all syscall participants exit. */
         for (n = 0; n < 10000 && raw_pending(f.completion) == 0; n++)
             usleep(1000);
@@ -275,7 +269,6 @@ ATF_TC_BODY(raw_return_cancel_revoke_completion_count, tc)
     (void)tc;
     run_raw_race(-1);
 }
-#ifdef DOOR_TESTS
 ATF_TC(raw_return_cancel_revoke_drained);
 ATF_TC_HEAD(raw_return_cancel_revoke_drained, tc)
 {
@@ -286,18 +279,14 @@ ATF_TC_BODY(raw_return_cancel_revoke_drained, tc)
 {
     int probe;
     (void)tc;
-    probe = open("/dev/door_test", O_RDWR | O_CLOEXEC);
-    ATF_REQUIRE_MSG(probe >= 0, "Build DOORFS_TEST kernel before running this test");
+    probe = test_doorfs_probe_open();
     run_raw_race(probe);
     ATF_REQUIRE(close(probe) == 0);
 }
-#endif
 
 ATF_TP_ADD_TCS(tp)
 {
-#ifdef DOOR_TESTS
     ATF_TP_ADD_TC(tp, raw_return_cancel_revoke_drained);
-#endif
     ATF_TP_ADD_TC(tp, raw_admission_rollback_and_full_queue);
     ATF_TP_ADD_TC(tp, raw_worker_exit_returns_reservation);
     ATF_TP_ADD_TC(tp, raw_return_cancel_revoke_completion_count);

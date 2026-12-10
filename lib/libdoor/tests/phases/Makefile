@@ -9,3 +9,8 @@ CFLAGS+=	-I${SRCTOP}/sys
 
 .include "../Makefile.inc"
 .include <bsd.test.mk>
+
+# Refresh the installed suite manifest when the program list changes.
+.if target(Kyuafile)
+Kyuafile: ${.CURDIR}/Makefile
+.endif

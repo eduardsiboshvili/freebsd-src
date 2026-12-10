@@ -3695,10 +3695,13 @@ fs/devfs/devfs_vnops.c		standard
 fs/doorfs/door_syscall.c	standard
 fs/doorfs/door_core.c		optional doorfs
 fs/doorfs/door_rpc.c		optional doorfs
+fs/doorfs/door_receive_set.c	optional doorfs
 fs/doorfs/door_test.c		optional doorfs
 fs/doorfs/door_xfer.c		optional doorfs
 fs/doorfs/door_shm.c		optional doorfs
+fs/doorfs/door_ool.c		optional doorfs
 fs/doorfs/door_file.c		optional doorfs
+fs/doorfs/door_gc.c		optional doorfs
 fs/doorfs/door_ctl.c		optional doorctl doorfs
 fs/fdescfs/fdesc_vfsops.c	optional fdescfs
 fs/fdescfs/fdesc_vnops.c	optional fdescfs

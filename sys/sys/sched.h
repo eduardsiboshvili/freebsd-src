@@ -285,6 +285,8 @@
 	    struct thread *, td, struct thread *, peer, const void *, wchan, int, flags) \
 	FUN((__VA_ARGS__), enum sched_shuttle_result, shuttle_sleep, \
 	    struct thread *, td, struct thread *, peer, const void *, wchan, int, flags) \
+	FUN((__VA_ARGS__), enum sched_shuttle_result, shuttle_retarget, \
+	    struct thread *, td, struct thread *, oldpeer, struct thread *, newpeer, const void *, wchan) \
 	FUN((__VA_ARGS__), enum sched_shuttle_result, shuttle_resume_to, \
 	    struct thread *, td, struct thread *, owner, int, flags) \
 	FUN((__VA_ARGS__), enum sched_shuttle_result, shuttle_swtch, \

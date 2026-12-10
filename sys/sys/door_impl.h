@@ -13,12 +13,14 @@
 #include <sys/types.h>
 #include <sys/condvar.h>
 #include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/queue.h>
 #include <sys/event.h>
+#include <sys/selinfo.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/sched.h>
-#include <sys/queue.h>
 #include <sys/refcount.h>
 #include <sys/taskqueue.h>
 #include <sys/ucred.h>
@@ -41,6 +43,18 @@
 #define DOOR_SHUTTLE_F_ASYNC_WAKE SCHED_SHUTTLE_F_ASYNC_WAKE
 
 MALLOC_DECLARE(M_DOORFS);
+
+struct door_receive_backup {
+    struct door *door;
+    struct file *file; /* weak; source d_lock, cleared before close teardown */
+    struct filecaps caps;
+    struct selinfo sel;
+    struct knlist knlist;
+    u_int refs;
+    uint64_t epoch;
+    uint32_t state;
+    bool armed, counted, callback;
+};
 
 enum door_xfer_mode {
 	DOOR_XFER_NONE = 0,
@@ -77,12 +91,17 @@ struct door_xfer {
 
 struct door_shm_region;
 
+struct door_receive_guard;
+struct door_gc_record;
+
 struct door_fd_bundle {
 	struct file **df_files;
 	struct filecaps *df_caps;
 	int *df_source_fds;
 	uint32_t *df_flags;
 	uint32_t df_count;
+	struct door_receive_guard *df_receive_guard;
+	struct door_gc_record *df_gc;
 };
 
 enum door_call_state {
@@ -101,7 +120,7 @@ enum door_call_type {
 struct door_call {
 	TAILQ_ENTRY(door_call) dc_link;
 	LIST_ENTRY(door_call) dc_id_link;
-	struct door *dc_id_owner; /* indexed queue membership; protected by d_lock */
+	struct door *dc_id_owner; /* queue or provisional admission ID; protected by d_lock */
 	struct cv dc_cv;
 	u_int dc_refs;
 	enum door_call_state dc_state;
@@ -143,16 +162,23 @@ struct door_call {
 	volatile u_int dc_request_ready;
 	bool dc_early_dispatch;
 	bool dc_oneway;
+	bool dc_send_once; /* message-only receive: no detached reply */
 	/* Kernel async: one terminal schedule; endpoint loss can prevent delivery. */
 	bool dc_async;
 	bool dc_async_scheduled; /* protected by the request Door's d_lock */
 	bool dc_async_reserved;
 	bool dc_async_reply_desc;
+	bool dc_reply_admitted; /* reply-FD descriptors committed at send */
+	bool dc_reply_notification_gone; /* protected by async source lock */
 	bool dc_async_receiving; /* protected by dc_async_source->d_lock */
 	TAILQ_ENTRY(door_call) dc_async_reply_link;
 	struct door *dc_async_source; /* held while descriptor reply exists */
 	struct door_call *dc_async_origin; /* notification holds origin */
 	struct door *dc_async_target; /* held through completion task */
+	/* A kernel-only send-once reply object; independent of relay lifetime. */
+	struct door_forward_reply *dc_forward_reply;
+	bool dc_forward_detached; /* original client waits on private reply state */
+	uint32_t dc_forward_depth;
 	struct task dc_async_task;
 	struct door_call *dc_async_enqueue_next; /* temporary post-unlock batch */
 	uint8_t *dc_async_result;
@@ -181,6 +207,7 @@ struct door_call {
 };
 
 struct door_server_binding {
+    uint64_t ds_receive_epoch;
 	LIST_ENTRY(door_server_binding) ds_link;
 	LIST_ENTRY(door_server_binding) ds_global_link;
 	struct door *ds_door;
@@ -202,12 +229,44 @@ LIST_HEAD(door_call_id_head, door_call);
 LIST_HEAD(door_server_head, door_server_binding);
 TAILQ_HEAD(door_shm_region_head, door_shm_region);
 
+LIST_HEAD(door_reply_watch_head, door_forward_reply);
+LIST_HEAD(door_no_senders_watch_head, door_no_senders_watch);
+LIST_HEAD(door_send_once_watch_head, door_send_once_watch);
+LIST_HEAD(door_send_possible_head, door_send_possible);
+#define DOOR_ONEWAY_PENDING_MAX 4096U
+#define DOOR_ASYNC_OUTSTANDING_MAX 256U
+
 struct door {
+	struct door_reply_watch_head d_reply_watches;
+	struct door_send_once_watch_head d_send_once_watches;
+	struct door_send_possible_head d_send_possible_watches;
+	struct knlist d_send_possible_knlist;
+	struct selinfo d_send_possible_sel;
+	struct knlist d_send_once_knlist;
+	struct selinfo d_send_once_sel;
 	struct mtx d_lock;
 	struct knlist d_completion_knlist;
+	struct knlist d_death_knlist;
+	struct selinfo d_death_sel;
+	struct knlist d_no_senders_knlist;
+	struct selinfo d_no_senders_sel;
+	uint64_t d_no_senders_generation;
+	uint64_t d_client_issued;
+	struct door_no_senders_watch_head d_no_senders_watches;
 	struct door_call *d_completion_held;
 	bool d_completion_manual;
+    /* Weak primary completion file; d_lock. Unknown extra files force roots. */
+    struct file *d_gc_completion_file;
+    bool d_gc_completion_opaque;
 	bool d_completion_reading;
+	struct door_receive_backup *d_receive_backup;
+    struct door_receive_offer *d_callback_offer;
+    uint32_t d_callback_pool_target; /* staged xattach worker count, or zero */
+    bool d_callback_paused, d_callback_needs_attach, d_callback_configured;
+	bool d_receive_manual;
+	bool d_receive_busy;
+	struct cv d_receive_cv;
+	struct selinfo d_receive_sel;
 	u_int d_refs;
 	u_int d_file_count;
 	uint64_t d_unref_generation;
@@ -236,7 +295,7 @@ struct door {
 	 */
 	u_int d_publications;
 	u_int d_client_count;
-	u_int d_async_reserved; /* accepted completions not yet enqueued */
+	u_int d_async_reserved; /* completion slots or pre-publication OOL sends */
 	/*
 	 * Set while the owner-list anchor is being removed.  This closes the
 	 * small lifetime window between unlinking the Door from door_list and
@@ -275,6 +334,7 @@ struct door {
 	struct door_server_binding *d_idle_server_hint;
 
 	uint64_t d_next_call_id;
+	uint64_t d_receive_epoch; /* exclusive receiver generation; d_lock */
 	u_int d_pending_count;
 	u_int d_active_count;
 	u_int d_server_count;
@@ -287,7 +347,26 @@ struct door {
 	size_t d_data_min;
 	size_t d_data_max;
 	u_int d_desc_max;
+	/* Protected only by the receive-dependency graph mutex. */
+	struct door_receive_edge *d_receive_edges;
+	struct door *d_receive_walk;
+	bool d_receive_seen;
 };
+
+void door_gc_init(void);
+void door_gc_fini(void);
+bool door_gc_busy(void);
+void door_gc_changed(void);
+struct door_gc_record *door_gc_record_create(struct file *, struct door *,
+    struct file **, uint32_t, volatile u_int *, bool, int);
+void door_gc_record_drop(struct door_gc_record *);
+int door_gc_bundle_prepare(struct door *, struct door_call *);
+void door_gc_bundle_publish(struct door_gc_record *);
+int door_gc_reply_prepare(struct door *, struct door_fd_bundle *);
+struct door *door_gc_file_target(const struct file *);
+bool door_gc_victim_lock(struct door *, uint64_t, struct file *);
+bool door_gc_owner_root(struct door *);
+void door_gc_victim_unlock(struct door *, bool);
 
 int door_core_init(void);
 int door_core_fini(void);
@@ -313,6 +392,82 @@ bool door_is_owner(struct door *, struct proc *);
 void door_owner_remove(struct door *);
 void door_file_installed(struct door *);
 void door_last_file_closed(struct door *);
+struct door_send_once {
+    struct door *door; /* object pin, never a service file or logical client */
+    bool busy, spent; /* protected by door->d_lock */
+    LIST_HEAD(, door_send_once_watch) watches;
+};
+struct door_client_batch {
+    struct door *door;
+    uint32_t makes;
+    bool owner_required, move_receive;
+    uint64_t receive_epoch;
+};
+struct door_cap_array_txn;
+int door_receive_guard_prepare(struct door *, struct file **, uint32_t,
+    struct door_receive_guard **);
+int door_cap_array_guard_prepare(struct door_cap_array_txn *, struct door *,
+    struct door_receive_guard **);
+void door_receive_guard_drop(struct door_receive_guard *);
+uint32_t door_reply_cap_targets(const struct file *, struct door **);
+
+int door_client_batch_lock(struct door_client_batch *, uint32_t, struct proc *);
+void door_client_batch_unlock(struct door_client_batch *, uint32_t);
+int door_receive_batch_lock(struct door_client_batch *, uint32_t, struct proc *);
+void door_receive_batch_release_list(void);
+void door_receive_move_commit_locked(struct door_receive_backup *);
+int door_cap_array_prepare(struct thread *, uint64_t, uint32_t, struct door *, struct door_cap_array_txn **);
+int door_cap_array_txn_add_endpoint(struct door_cap_array_txn *, struct door *);
+int door_cap_array_txn_add_completion(struct door_cap_array_txn *, struct door *);
+int door_cap_array_txn_lock(struct thread *, struct door_cap_array_txn *);
+void door_cap_array_txn_unlock(struct door_cap_array_txn *);
+void door_cap_array_txn_unlock_except(struct door_cap_array_txn *, struct door *);
+int door_forward_cap_array_bound(struct door *, struct thread *,
+    const struct door_ioc_forward_cap_array *);
+struct file *door_cap_array_txn_file(struct door_cap_array_txn *);
+void door_cap_array_commit_locked(struct door_cap_array_txn *);
+void door_cap_array_finish(struct thread *, struct door_cap_array_txn *);
+void door_cap_array_txn_drop(struct thread *, struct door_cap_array_txn *);
+int door_send_once_cap_array_fd(struct thread *, int, const struct door_ioc_cap_array_send *);
+int door_send_once_cap_array_submit(struct door_send_once *, struct thread *, const struct door_ioc_cap_array_send *);
+bool door_cap_array_is_file(const struct file *);
+int door_cap_array_create_fd(struct thread *, const struct door_ioc_cap_array *, int *);
+int door_cap_array_count_fd(struct thread *, int, uint32_t *);
+int door_cap_array_unpack_fd(struct thread *, int, struct door_ioc_cap_array *, void *);
+void door_send_possible_notify_locked(struct door *);
+int door_send_possible_watch_fd(struct thread *, int, uint32_t, int *);
+int door_send_possible_status_fd(struct thread *, int, struct door_ioc_send_possible *);
+void door_send_once_notify_locked(struct door_send_once *);
+void door_send_once_dead_locked(struct door *);
+int door_send_once_watch_fd(struct thread *, int, int *);
+int door_send_once_watch_status_fd(struct thread *, int,
+    struct door_ioc_send_once_watch *);
+struct door_ool_batch {
+    uint32_t count;
+    struct door_ool_range ranges[DOOR_OOL_CONSUMEV_MAX];
+};
+int door_ool_consumev_files(struct thread *, const struct door_ool_range *,
+    uint32_t, struct file **);
+int door_send_once_oolv_fd(struct thread *, int,
+    const struct door_ioc_send_once_send *, const struct door_ool_batch *);
+int door_send_once_ool_submit_impl(struct door_send_once *, struct thread *,
+    const struct door_ioc_send_once_ool *, const struct door_ool_batch *);
+int door_send_once_ool_fd(struct thread *, int, const struct door_ioc_send_once_ool *);
+int door_send_once_ool_submit(struct door_send_once *, struct thread *,
+    const struct door_ioc_send_once_ool *);
+int door_ool_consumev_fd(struct thread *, const struct door_ool_range *,
+    uint32_t, uint64_t);
+int door_ool_consume_file(struct thread *, uint64_t, uint64_t, struct file **);
+int door_send_once_create_fd(struct thread *, int,
+    const struct door_ioc_send_once_create *, int *);
+int door_send_once_send_fd(struct thread *, int,
+    const struct door_ioc_send_once_send *);
+int door_send_once_info_fd(struct thread *, int, struct door_ioc_send_once_info *);
+int door_send_once_submit(struct door_send_once *, struct thread *,
+    const struct door_ioc_send_once_send *);
+int door_client_export_fd(struct thread *, int,
+    const struct door_ioc_client_export *, int *);
+int door_client_admit_locked(struct door *);
 int door_client_open(struct door *);
 void door_client_closed(struct door *);
 void door_maybe_orphan(struct door *);
@@ -338,10 +493,17 @@ int door_shm_call_capture_locked(struct door *, struct thread *,
     const struct door_ioc_shm_ref *, struct door_call *);
 int door_shm_server_export_locked(
     struct door_call *, struct thread *, struct door_ioc_shm_ref *, uint64_t *);
+bool door_shm_transfer_idle_locked(struct door *);
+bool door_shm_transfer_ready_locked(struct door *, struct thread *);
+void door_shm_receive_handoff_locked(struct door *);
+void door_shm_receive_notify_locked(struct door *);
+void door_shm_rebind_epoch_locked(struct door *, uint64_t);
+int door_shm_next(struct door *, struct door_ioc_shm_next *, struct thread *);
 void door_shm_region_drop(struct door_shm_region *);
 void door_shm_revoke_all(struct door *);
 int door_shm_pair_op(struct door *, const struct door_ioc_shm_pair *,
     unsigned int, struct thread *);
+void door_shm_view_attach_complete(struct door *, struct door_ioc_shm_view *, bool);
 int door_shm_view_op(struct door *, struct door_ioc_shm_view *,
     const struct door_ioc_shm_view_segment *, unsigned int, struct thread *);
 bool door_shm_view_exit_pending(struct door *, pid_t);
@@ -352,10 +514,56 @@ int door_publication_hold(struct door *);
 int door_owner_publication_hold(struct door *, struct proc *);
 void door_publication_drop(struct door *);
 int door_owner_lock(struct door *, struct proc *);
+int door_owner_lock_any(struct door *, struct proc *);
+int door_receive_owner_claim(struct door *, struct thread *, uint64_t);
+struct door_receive_claim_txn;
+int door_receive_claim_prepare(struct thread *, struct door *,
+    const struct door_fd_bundle *, struct door_receive_claim_txn **);
+struct file *door_receive_claim_import(struct door_receive_claim_txn *,
+    struct file *, const struct filecaps **);
+int door_receive_claim_lock(struct thread *, struct door_receive_claim_txn *);
+void door_receive_claim_commit(struct thread *, struct door_receive_claim_txn *);
+void door_receive_claim_unlock(struct thread *, struct door_receive_claim_txn *);
+void door_receive_claim_drop(struct thread *, struct door_receive_claim_txn *);
+int door_receive_claim_batch_lock(struct thread *, struct door **, uint32_t,
+    struct door_receive_backup **, uint32_t);
+void door_receive_claim_batch_commit(struct thread *, struct door_receive_backup *);
+void door_receive_claim_batch_unlock(struct thread *, struct door **, uint32_t,
+    struct door *);
+int door_receive_backup_claim_owner(struct door_receive_backup *, struct thread *);
+bool door_receive_backup_owner_exit_locked(struct door *);
+void door_receive_backup_notify_locked(struct door *);
+void door_receive_backup_invalidate_locked(struct door *, uint32_t);
+int door_callback_backup_create_fd(struct thread *, int, int *);
+int door_callback_backup_claim_fd(struct thread *, int, int *);
+int door_receive_backup_create_fd(struct thread *, int, int *);
+int door_receive_backup_claim_fd(struct thread *, int, int *);
+int door_receive_backup_query_fd(struct thread *, int, struct door_ioc_receive_backup *);
+int door_receive_offer_fd(struct thread *, int, int *);
+int door_receive_claim_fd(struct thread *, int, int *);
+int door_revoke_owned(struct door *, struct proc *);
 
+struct door_call_consume {
+    const struct door_ool_batch *batch; /* NULL for legacy single/array CALL. */
+	uint64_t source, size, result_ptr;
+	bool consumed;
+    bool array_mode; /* source/size describe array entries/count, not a VA range. */
+};
+int door_call_cap_array(struct door *, struct door_ioc_call_cap_array *,
+    struct thread *, uint64_t, bool *);
+int door_call_ool_consumev(struct door *, struct door_ioc_call_oolv *,
+    const struct door_ool_batch *, struct thread *, uint64_t, bool *);
+int door_call_ool_consume(struct door *, struct door_ioc_call_ool *,
+    struct thread *, uint64_t, bool *);
 int door_call_full(struct door *, struct door_ioc_call *, struct thread *);
+int door_async_call_cap_array(struct door *, struct door *,
+    const struct door_ioc_async_call_cap_array *, struct thread *);
+int door_async_call_ool_consumev(struct door *, struct door *,
+    const struct door_ioc_async_call_oolv *, const struct door_ool_batch *, struct thread *);
+int door_async_call_ool_consume(struct door *, struct door *,
+    const struct door_ioc_async_call_ool *, struct thread *);
 int door_async_call(struct door *, struct door *,
-    const struct door_ioc_async_call *, struct thread *);
+    const struct door_ioc_async_call *, struct thread *, uint64_t, uint32_t);
 int door_async_cancel(struct door *, struct door *, uint64_t);
 int door_async_recv_desc(struct door *, struct door *,
     const struct door_ioc_async_recv_desc *, struct thread *, uint32_t *);
@@ -370,10 +578,72 @@ struct door_async_batch {
 };
 void door_async_batch_init(struct door_async_batch *);
 void door_async_batch_flush(struct door_async_batch *);
+int door_forward_ool_consumev_bound(struct door *, struct thread *,
+    const struct door_ioc_forward_oolv *, const struct door_ool_batch *);
+int door_forward_ool_consume_bound(struct door *, struct thread *,
+    const struct door_ioc_forward_ool *);
+int door_forward_bound(struct door *, struct thread *,
+    const struct door_ioc_forward *, const struct door_ioc_forward_resources *);
+int door_client_issuance_fd(struct thread *, int, struct door_ioc_no_senders_sync *);
+int door_no_senders_watch_sync_fd(struct thread *, int, uint64_t, int *);
+int door_no_senders_status_sync_fd(struct thread *, int, struct door_ioc_no_senders_sync *);
+void door_no_senders_notify_locked(struct door *);
+int door_no_senders_watch_fd(struct thread *, int, int *);
+int door_no_senders_status_fd(struct thread *, int, struct door_ioc_no_senders_watch *);
+void door_endpoint_notify_locked(struct door *);
+int door_endpoint_watch_fd(struct thread *, int, int *);
+int door_endpoint_status_fd(struct thread *, int, struct door_ioc_endpoint_watch *);
+void door_reply_watch_revoke(struct door *);
+bool door_ool_busy(void);
+bool door_ool_is_file(const struct file *);
+int door_ool_receive_map(struct thread *, struct file *,
+    const struct filecaps *, struct door_receive_ool *);
+void door_ool_receive_unmap(struct thread *, const struct door_receive_ool *);
+int door_ool_create_fd(struct thread *, const struct door_ioc_ool_create *, int *);
+int door_ool_info_fd(struct thread *, int, struct door_ioc_ool_info *);
+int door_reply_watch_fd(struct thread *, int, struct door_ioc_reply_watch *);
+int door_reply_export_bound(struct thread *,
+    const struct door_ioc_reply_export *, int *);
+int door_return_cap_array_bound(struct thread *,
+    const struct door_ioc_return_cap_array *);
+int door_return_ool_consumev_bound(struct thread *,
+    const struct door_ioc_return_oolv *, const struct door_ool_batch *);
+int door_return_ool_consume_bound(struct thread *,
+    const struct door_ioc_return_ool *);
+int door_reply_cap_array_fd(struct thread *, int,
+    const struct door_ioc_reply_cap_array *);
+int door_reply_ool_consumev_fd(struct thread *, int,
+    const struct door_ioc_reply_oolv *, const struct door_ool_batch *);
+int door_reply_ool_consume_fd(struct thread *, int,
+    const struct door_ioc_reply_ool *);
+int door_reply_send_desc_fd(struct thread *, int,
+    const struct door_ioc_reply_send_desc *);
+int door_reply_send_fd(struct thread *, int, const struct door_ioc_reply_send *);
+int door_receive_request(struct door *, struct thread *, struct door_ioc_receive *,
+    void *, int *, struct door_ioc_receive_desc *);
+void door_receive_set_init(void);
+void door_receive_set_fini(void);
+bool door_receive_set_busy(void);
+void door_receive_sets_owner_exit(struct proc *);
+int door_receive_set_create_fd(struct thread *, int *);
+int door_receive_set_ctl_fd(struct thread *, int, struct door_ioc_receive_set_ctl *);
+int door_receive_set_wait_fd(struct thread *, int, struct door_ioc_receive_set_wait *, void *, int *);
+void door_receive_set_notify_locked(struct door *);
+int door_receive_set_request(struct thread *, struct door_ioc_receive_set *, void *, int *);
+int door_receive_request_full(struct door *, struct thread *, struct door_ioc_receive *,
+    void *, int *, struct door_ioc_receive_desc *, size_t, uint64_t);
+void door_receiver_notify_locked(struct door *);
 void door_async_schedule_locked(struct door *, struct door_call *, int,
     uint8_t *, size_t, struct door_async_batch *);
 int door_call_shm(struct door *, struct door_ioc_call_shm *, struct thread *);
 int door_server_bind(struct door *, struct thread *);
+int door_server_bind_epoch(struct door *, struct thread *, uint64_t);
+bool door_callback_transfer_idle_locked(struct door *);
+void door_callback_notify_locked(struct door *);
+int door_callback_offer_fd(struct thread *, int, int *);
+int door_callback_claim_fd(struct thread *, int, int *);
+int door_callback_owner_claim(struct door *, struct thread *, uint64_t);
+int door_callback_control(struct door *, struct thread *, struct door_ioc_callback_control *);
 int door_cancel(struct door *, struct door_ioc_cancel *, struct thread *);
 int door_getparam(struct door *, struct door_ioc_param *);
 int door_setparam(struct door *, struct door_ioc_param *, struct thread *);

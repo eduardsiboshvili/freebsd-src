@@ -50,6 +50,9 @@ door_compat_decode(uint32_t op, const uint32_t words[5],
     case DOOR_SC_EMPTY_CALL_MAPPED:
         /* register results and scalar RETURN IDs require 64-bit registers. */
         return (ENOSYS);
+    case DOOR_SC_RECEIVE_SET_CREATE:
+        out->arg[0] = words[0];
+        break;
     case DOOR_SC_CREATE:
         out->arg[0] = words[0];
         out->arg[1] = words[1];
@@ -62,10 +65,64 @@ door_compat_decode(uint32_t op, const uint32_t words[5],
             (int64_t)(int32_t)words[1] : (int64_t)words[1];
         out->arg[2] = words[2];
         break;
+    case DOOR_SC_RECEIVE_SET:
+    case DOOR_SC_OOL_CREATE:
+    case DOOR_SC_OOL_CONSUMEV:
+    case DOOR_SC_FORWARD_OOL_CONSUME:
+    case DOOR_SC_FORWARD_OOL_CONSUMEV:
+    case DOOR_SC_RETURN_OOL_CONSUMEV:
+    case DOOR_SC_RETURN_OOL_CONSUME:
+    case DOOR_SC_FORWARD_CAP_ARRAY:
+    case DOOR_SC_RETURN_CAP_ARRAY:
+    case DOOR_SC_REPLY_EXPORT:
+    case DOOR_SC_FORWARD:
+    case DOOR_SC_FORWARD_RESOURCES:
     case DOOR_SC_RETURN:
     case DOOR_SC_CRED:
         out->arg[0] = words[0];
         break;
+    case DOOR_SC_REPLY_OOL_CONSUMEV:
+    case DOOR_SC_ASYNC_CALL_OOL_CONSUMEV:
+    case DOOR_SC_CALL_OOL_CONSUMEV:
+    case DOOR_SC_SEND_ONCE_OOL_CONSUMEV:
+    case DOOR_SC_SEND_ONCE_OOL_CONSUME:
+    case DOOR_SC_CALL_OOL_CONSUME:
+    case DOOR_SC_ASYNC_CALL_OOL_CONSUME:
+    case DOOR_SC_REPLY_OOL_CONSUME:
+    case DOOR_SC_SEND_ONCE_CAP_ARRAY:
+    case DOOR_SC_CALL_CAP_ARRAY:
+    case DOOR_SC_ASYNC_CALL_CAP_ARRAY:
+    case DOOR_SC_REPLY_CAP_ARRAY:
+    case DOOR_SC_CAP_ARRAY:
+    case DOOR_SC_SEND_POSSIBLE:
+    case DOOR_SC_SEND_ONCE_WATCH:
+    case DOOR_SC_SEND_ONCE_CREATE:
+    case DOOR_SC_SEND_ONCE_SEND:
+    case DOOR_SC_SEND_ONCE_INFO:
+    case DOOR_SC_RECEIVE_SET_CTL:
+    case DOOR_SC_RECEIVE_SET_WAIT:
+    case DOOR_SC_RECEIVE_BACKUP_CREATE:
+    case DOOR_SC_RECEIVE_BACKUP_CLAIM:
+    case DOOR_SC_RECEIVE_BACKUP_QUERY:
+    case DOOR_SC_CALLBACK_BACKUP_CREATE:
+    case DOOR_SC_CALLBACK_BACKUP_CLAIM:
+    case DOOR_SC_SHM_NEXT:
+    case DOOR_SC_CALLBACK_OFFER:
+    case DOOR_SC_CALLBACK_CLAIM:
+    case DOOR_SC_CALLBACK_CONTROL:
+    case DOOR_SC_RECEIVE_OFFER:
+    case DOOR_SC_RECEIVE_CLAIM:
+    case DOOR_SC_RECEIVE:
+    case DOOR_SC_RECEIVE_DESC:
+    case DOOR_SC_REPLY_SEND:
+    case DOOR_SC_REPLY_SEND_DESC:
+    case DOOR_SC_OOL_INFO:
+    case DOOR_SC_REPLY_WATCH:
+    case DOOR_SC_ENDPOINT_WATCH:
+    case DOOR_SC_NO_SENDERS_WATCH:
+    case DOOR_SC_CLIENT_EXPORT:
+    case DOOR_SC_NO_SENDERS_SYNC:
+    case DOOR_SC_ASYNC_RECV_DESC:
     case DOOR_SC_CALL:
     case DOOR_SC_INFO:
     case DOOR_SC_CANCEL:
@@ -76,6 +133,7 @@ door_compat_decode(uint32_t op, const uint32_t words[5],
     case DOOR_SC_CALL_SHM:
     case DOOR_SC_SHM_DESTROY:
     case DOOR_SC_ASYNC_CALL:
+    case DOOR_SC_ASYNC_CALL_DESC:
     case DOOR_SC_ASYNC_CANCEL_FULL:
     case DOOR_SC_SHM_VIEW_PUBLISH:
     case DOOR_SC_SHM_VIEW_ATTACH:

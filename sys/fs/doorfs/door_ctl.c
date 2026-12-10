@@ -468,10 +468,11 @@ door_named_unregister(struct door_ctl_unregister *arg, struct thread *td)
 		door_drop(door);
 		return (ENOENT);
 	}
-	if (!door_is_owner(door, td->td_proc)) {
+	error = door_owner_lock_any(door, td->td_proc);
+	if (error != 0) {
 		mtx_unlock(&door_named_lock);
 		door_drop(door);
-		return (EPERM);
+		return (error);
 	}
 
 	if (e->dne_dead_linked) {
@@ -486,6 +487,7 @@ door_named_unregister(struct door_ctl_unregister *arg, struct thread *td)
 	door_named_count--;
 	if (live)
 		e->dne_door = NULL;
+	mtx_unlock(&door->d_lock);
 	mtx_unlock(&door_named_lock);
 
 	if (published != NULL) {
