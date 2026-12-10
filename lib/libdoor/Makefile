@@ -14,7 +14,10 @@ MLINKS= door.3 door_shm_region_next.3 \
  door.3 door_callback_offer.3 \
  door.3 door_callback_claim.3 \
  door.3 door_callback_attach.3 \
-  door.3 door_receive_backup_create.3 \
+  door.3 door_receive_backup_queue_create.3 \
+ door.3 door_callback_backup_queue_create.3 \
+ door.3 door_receive_backup_queue_cancel.3 \
+ door.3 door_receive_backup_create.3 \
  door.3 door_receive_backup_claim.3 \
  door.3 door_receive_backup_query.3 \
   door.3 door_forward_cap_array.3 \

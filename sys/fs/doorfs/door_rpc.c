@@ -7,6 +7,7 @@
 #include "opt_doorfs.h"
 
 #include <sys/param.h>
+#include <sys/kernel.h>
 #include <sys/poll.h>
 #include <machine/atomic.h>
 #include <sys/systm.h>
@@ -150,6 +151,7 @@ static struct mtx door_binding_registry_lock;
  * free.
  */
 static volatile u_int door_call_live;
+static volatile u_int door_backup_queue_live;
 
 /*
  * Bounded reply spinning can avoid a park for short handoffs on 4BSD.
@@ -301,7 +303,8 @@ door_rpc_cache_fini(void)
 bool
 door_rpc_calls_busy(void)
 {
-	return (atomic_load_acq_int(&door_call_live) != 0);
+	return (atomic_load_acq_int(&door_call_live) != 0 ||
+        atomic_load_acq_int(&door_backup_queue_live) != 0);
 }
 
 bool
@@ -2449,6 +2452,218 @@ door_request_limits_locked(struct door *door, struct door_call *call,
         error = door_receive_guard_prepare(door, call->dc_request_fds.df_files,
             call->dc_request_fds.df_count,
             &call->dc_request_fds.df_receive_guard);
+    return (error);
+}
+
+/* A registration owns a prepared request and one ordinary request-capacity
+ * reservation. The registry never acquires endpoint locks: endpoint -> registry
+ * is the sole nesting order. Tasks remove entries before acquiring endpoints. */
+struct door_backup_delivery {
+    LIST_ENTRY(door_backup_delivery) link;
+    struct task task;
+    struct door *target;
+    struct door_receive_backup *backup; /* pinned by call's token file */
+    struct door_call *call;
+    bool scheduled, cancelled;
+};
+static LIST_HEAD(, door_backup_delivery) door_backup_deliveries =
+    LIST_HEAD_INITIALIZER(door_backup_deliveries);
+static struct mtx door_backup_delivery_lock;
+MTX_SYSINIT(door_backup_delivery_registry, &door_backup_delivery_lock,
+    "door backup deliveries", MTX_DEF);
+
+static void
+door_backup_delivery_schedule_locked(struct door_backup_delivery *delivery, bool cancel)
+{
+    mtx_assert(&door_backup_delivery_lock, MA_OWNED);
+    delivery->cancelled |= cancel;
+    if (!delivery->scheduled) {
+        delivery->scheduled = true;
+        taskqueue_enqueue(taskqueue_thread, &delivery->task);
+    }
+}
+
+void
+door_backup_queue_source_locked(struct door *source, bool ready)
+{
+    struct door_backup_delivery *delivery;
+    mtx_assert(&source->d_lock, MA_OWNED);
+    mtx_lock(&door_backup_delivery_lock);
+    LIST_FOREACH(delivery, &door_backup_deliveries, link)
+        if (delivery->backup->door == source)
+            door_backup_delivery_schedule_locked(delivery, !ready);
+    mtx_unlock(&door_backup_delivery_lock);
+}
+
+void
+door_backup_queue_target_dead(struct door *target)
+{
+    struct door_backup_delivery *delivery;
+    mtx_lock(&door_backup_delivery_lock);
+    LIST_FOREACH(delivery, &door_backup_deliveries, link)
+        if (delivery->target == target)
+            door_backup_delivery_schedule_locked(delivery, true);
+    mtx_unlock(&door_backup_delivery_lock);
+}
+
+static void
+door_backup_delivery_task(void *context, int pending __unused)
+{
+    struct door_backup_delivery *delivery = context;
+    struct door_receive_backup *backup = delivery->backup;
+    struct door *source = backup->door, *target = delivery->target;
+    struct door *first = (uintptr_t)source < (uintptr_t)target ? source : target;
+    struct door *second = first == source ? target : source;
+    struct door_call *call = delivery->call;
+    bool cancel;
+
+    mtx_lock(&door_backup_delivery_lock);
+    cancel = delivery->cancelled;
+    LIST_REMOVE(delivery, link);
+    mtx_unlock(&door_backup_delivery_lock);
+    mtx_lock_flags(&first->d_lock, MTX_DUPOK);
+    mtx_lock_flags(&second->d_lock, MTX_DUPOK);
+    KASSERT(target->d_async_reserved != 0, ("backup request reservation underflow"));
+    target->d_async_reserved--;
+    if (!cancel && !source->d_revoked && !source->d_orphaning &&
+        backup->armed && backup->state == DOOR_RECEIVE_BACKUP_READY &&
+        source->d_receive_backup == backup && source->d_receive_epoch == backup->epoch &&
+        !target->d_revoked && !target->d_orphaning &&
+        door_check_limits_locked(target, sizeof(struct door_backup_message), 1) == 0) {
+        struct door_backup_message *message = (void *)call->dc_request.dx_buffer;
+        message->dbm_endpoint = source->d_uniquifier;
+        message->dbm_epoch = backup->epoch;
+        do {
+            call->dc_id = target->d_next_call_id++;
+            if (target->d_next_call_id == 0)
+                target->d_next_call_id = 1;
+        } while (door_call_check_id_locked(target, call->dc_id) != 0);
+        door_call_hold(call); /* queue reference, independent of task */
+        KASSERT(target->d_receive_manual, ("backup target changed kind"));
+        (void)door_call_dispatch_locked(target, call);
+    }
+    door_send_possible_notify_locked(target);
+    mtx_unlock(&second->d_lock);
+    mtx_unlock(&first->d_lock);
+    /* No file close, final reference drop, VM or allocation under locks. */
+    door_call_local_drop(call);
+    door_drop(target);
+    free(delivery, M_DOORFS);
+    atomic_subtract_int(&door_backup_queue_live, 1);
+}
+
+int
+door_backup_queue_cancel_fd(struct thread *td, int fd)
+{
+    static const cap_rights_t rights = CAP_RIGHTS_INITIALIZER(CAP_WRITE);
+    struct door_backup_delivery *delivery;
+    struct file *fp;
+    int error = fget(td, fd, &rights, &fp);
+    if (error != 0)
+        return (error);
+    if (!door_receive_backup_is_file(fp)) {
+        fdrop(fp, td);
+        return (EINVAL);
+    }
+    error = EALREADY;
+    mtx_lock(&door_backup_delivery_lock);
+    LIST_FOREACH(delivery, &door_backup_deliveries, link)
+        if (delivery->backup == fp->f_data && !delivery->cancelled) {
+            door_backup_delivery_schedule_locked(delivery, true);
+            error = 0;
+            break;
+        }
+    mtx_unlock(&door_backup_delivery_lock);
+    fdrop(fp, td);
+    return (error);
+}
+
+int
+door_backup_queue_create_fd(struct thread *td, int source_fd, int target_fd,
+    uint64_t cookie, bool callback, int *result)
+{
+    static const cap_rights_t call_rights = CAP_RIGHTS_INITIALIZER(CAP_DOOR_CALL);
+    struct file *destination, *token = NULL;
+    struct door_backup_delivery *delivery;
+    struct door_call *call;
+    struct door_receive_backup *backup;
+    struct door *source, *target;
+    int error, fd;
+
+    error = fget(td, target_fd, &call_rights, &destination);
+    if (error != 0)
+        return (error);
+    if (!door_file_is_door(destination) || destination->f_data == NULL) {
+        fdrop(destination, td);
+        return (EINVAL);
+    }
+    target = destination->f_data;
+    error = door_backup_queue_token_create_fd(td, source_fd, callback, &fd, &token);
+    if (error != 0) {
+        fdrop(destination, td);
+        return (error);
+    }
+    backup = token->f_data;
+    source = backup->door;
+    call = door_call_alloc_fixed();
+    refcount_init(&call->dc_refs, 1);
+    call->dc_state = DOOR_CALL_PENDING;
+    call->dc_type = DOOR_CALL_RPC;
+    call->dc_oneway = call->dc_send_once = true;
+    call->dc_cred = crhold(td->td_ucred);
+    call->dc_pid = td->td_proc->p_pid;
+    call->dc_request.dx_mode = DOOR_XFER_BUFFER;
+    call->dc_request.dx_size = sizeof(struct door_backup_message);
+    call->dc_request.dx_buffer = malloc(call->dc_request.dx_size, M_DOORFS, M_WAITOK | M_ZERO);
+    call->dc_request.dx_buffer_owned = true;
+    struct door_backup_message *message = (void *)call->dc_request.dx_buffer;
+    message->dbm_version = DOOR_BACKUP_MESSAGE_VERSION;
+    message->dbm_flags = callback ? DOOR_BACKUP_MESSAGE_CALLBACK : 0;
+    message->dbm_cookie = cookie;
+    struct door_fd_bundle *bundle = &call->dc_request_fds;
+    bundle->df_count = 1;
+    bundle->df_files = malloc(sizeof(*bundle->df_files), M_DOORFS, M_WAITOK);
+    bundle->df_files[0] = token; /* fget reference moves to prepared request */
+    bundle->df_caps = malloc(sizeof(*bundle->df_caps), M_DOORFS, M_WAITOK);
+    filecaps_init(&bundle->df_caps[0]);
+    cap_rights_init(&bundle->df_caps[0].fc_rights, CAP_READ, CAP_WRITE, CAP_EVENT, CAP_FSTAT);
+    bundle->df_caps[0].fc_nioctls = 0; /* CAP_IOCTL is absent */
+    atomic_store_rel_int(&call->dc_request_ready, 1);
+    delivery = malloc(sizeof(*delivery), M_DOORFS, M_WAITOK | M_ZERO);
+    atomic_add_int(&door_backup_queue_live, 1);
+    delivery->target = target;
+    delivery->backup = backup;
+    delivery->call = call;
+    TASK_INIT(&delivery->task, 0, door_backup_delivery_task, delivery);
+    error = door_backup_queue_owner_lock(td, source, target);
+    if (error == 0) {
+        if (!backup->armed || backup->state != DOOR_RECEIVE_BACKUP_WAITING ||
+            source->d_receive_backup != backup || source->d_receive_epoch != backup->epoch)
+            error = EALREADY;
+        else
+            error = door_request_limits_locked(target, call, call->dc_request.dx_size, 1);
+        if (error == 0 && target->d_pending_count + target->d_async_reserved >= DOOR_ONEWAY_PENDING_MAX)
+            error = EAGAIN;
+        if (error == 0) {
+            target->d_async_reserved++;
+            door_hold(target);
+            mtx_lock(&door_backup_delivery_lock);
+            LIST_INSERT_HEAD(&door_backup_deliveries, delivery, link);
+            mtx_unlock(&door_backup_delivery_lock);
+        }
+        door_backup_queue_owner_unlock(td, source, target);
+        mtx_lock(&target->d_lock);
+        door_send_possible_notify_locked(target);
+        mtx_unlock(&target->d_lock);
+    }
+    if (error != 0) {
+        fdclose(td, token, fd);
+        door_call_local_drop(call);
+        free(delivery, M_DOORFS);
+        atomic_subtract_int(&door_backup_queue_live, 1);
+    } else
+        *result = fd;
+    fdrop(destination, td);
     return (error);
 }
 

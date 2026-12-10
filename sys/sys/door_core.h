@@ -167,6 +167,22 @@ struct door_kdesc {
 #define DOOR_SC_REPLY_OOL_CONSUMEV 87U
 #define DOOR_SC_RETURN_OOL_CONSUMEV 88U
 #define DOOR_SC_FORWARD_OOL_CONSUMEV 89U
+#define DOOR_SC_BACKUP_QUEUE 90U
+#define DOOR_BACKUP_QUEUE_MANUAL 1U
+#define DOOR_BACKUP_QUEUE_CALLBACK 2U
+#define DOOR_BACKUP_QUEUE_CANCEL 3U
+#define DOOR_BACKUP_MESSAGE_VERSION 1U
+#define DOOR_BACKUP_MESSAGE_CALLBACK 1U
+struct door_backup_message {
+    uint32_t dbm_version, dbm_flags;
+    uint64_t dbm_cookie, dbm_endpoint, dbm_epoch;
+};
+struct door_ioc_backup_queue {
+    uint32_t dibq_version, dibq_operation;
+    int32_t dibq_source, dibq_target;
+    uint64_t dibq_cookie;
+    uint32_t dibq_flags, dibq_reserved;
+};
 struct door_ioc_shm_next {
     uint32_t disn_version, disn_flags;
     uint64_t disn_after, disn_id, disn_size;

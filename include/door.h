@@ -888,6 +888,15 @@ typedef struct door_receive_backup_status {
 int door_callback_backup_create(int);
 int door_callback_backup_claim(int);
 int door_callback_backup_query(int, door_receive_backup_status_t *);
+/* Reserve a supervisor request slot and return a CLOEXEC backup observer.
+ * Owner loss delivers door_backup_message_t plus one READY token. Closing the
+ * observer alone does not cancel delivery; cancel releases its private pin.
+ * Destination must be a descriptor-capable manual receive endpoint.
+ * Callback tokens require explicit callback claim/attach after delivery. */
+typedef struct door_backup_message door_backup_message_t;
+int door_receive_backup_queue_create(int, int, uint64_t);
+int door_callback_backup_queue_create(int, int, uint64_t);
+int door_receive_backup_queue_cancel(int);
 int door_receive_backup_create(int);
 int door_receive_backup_claim(int);
 int door_receive_backup_query(int, door_receive_backup_status_t *);

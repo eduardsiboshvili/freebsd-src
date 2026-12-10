@@ -598,6 +598,52 @@ door_receive_backup_claim_owner(struct door_receive_backup *backup, struct threa
     return (error);
 }
 
+/* Registration uses the same global order as multi-endpoint ownership commits. */
+int
+door_backup_queue_owner_lock(struct thread *td, struct door *source, struct door *target)
+{
+    int error = 0;
+    if (source == target)
+        return (ELOOP);
+    PROC_LOCK(td->td_proc);
+    mtx_lock(&door_list_lock);
+    struct door *first = (uintptr_t)source < (uintptr_t)target ? source : target;
+    struct door *second = first == source ? target : source;
+    mtx_lock_flags(&first->d_lock, MTX_DUPOK);
+    mtx_lock_flags(&second->d_lock, MTX_DUPOK);
+    if ((td->td_proc->p_flag & P_PPWAIT) != 0)
+        error = EBUSY;
+    else if ((td->td_proc->p_flag2 & P2_WEXIT) != 0)
+        error = ESRCH;
+    else if (!source->d_owner_linked || source->d_owner != td->td_proc)
+        error = EPERM;
+    else if (source->d_revoked || source->d_orphaning ||
+        target->d_revoked || target->d_orphaning)
+        error = EBADF;
+    else if (!target->d_receive_manual || target->d_completion_manual)
+        error = EOPNOTSUPP;
+    else if (target->d_owner_cred == NULL ||
+        target->d_owner_cred->cr_prison != td->td_ucred->cr_prison)
+        error = EXDEV;
+    if (error != 0)
+        door_backup_queue_owner_unlock(td, source, target);
+    return (error);
+}
+
+void
+door_backup_queue_owner_unlock(struct thread *td, struct door *source, struct door *target)
+{
+    if ((uintptr_t)source < (uintptr_t)target) {
+        mtx_unlock(&target->d_lock);
+        mtx_unlock(&source->d_lock);
+    } else {
+        mtx_unlock(&source->d_lock);
+        mtx_unlock(&target->d_lock);
+    }
+    mtx_unlock(&door_list_lock);
+    PROC_UNLOCK(td->td_proc);
+}
+
 /* Final auto-receive transaction: PROC -> owner list -> sorted endpoints.
  * Usercopy/FD allocation happened earlier. All sources validate before commit. */
 int
@@ -1168,6 +1214,7 @@ door_revoke_impl(struct door *door, struct proc *owner)
 			door_server_wake_async_locked(ds);
 	}
 	mtx_unlock(&door->d_lock);
+	door_backup_queue_target_dead(door);
 	door_reply_watch_revoke(door);
 	door_async_batch_flush(&batch);
 

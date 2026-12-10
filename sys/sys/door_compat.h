@@ -67,6 +67,7 @@ door_compat_decode(uint32_t op, const uint32_t words[5],
         break;
     case DOOR_SC_RECEIVE_SET:
     case DOOR_SC_OOL_CREATE:
+    case DOOR_SC_BACKUP_QUEUE:
     case DOOR_SC_OOL_CONSUMEV:
     case DOOR_SC_FORWARD_OOL_CONSUME:
     case DOOR_SC_FORWARD_OOL_CONSUMEV:

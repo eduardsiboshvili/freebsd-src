@@ -131,6 +131,9 @@ LIBDOOR_1.0 {
     door_callback_attach;
     door_callback_xattach;
     door_shm_region_next;
+    door_receive_backup_queue_create;
+    door_callback_backup_queue_create;
+    door_receive_backup_queue_cancel;
     door_receive_backup_create;
     door_receive_backup_claim;
     door_receive_backup_query;

@@ -1595,6 +1595,34 @@ door_receive_claim(int fd)
     return ((int)__door_syscall(DOOR_SC_RECEIVE_CLAIM, fd, 0, 0, 0, 0));
 }
 
+static int
+door_backup_queue(int source, int target, uint64_t cookie, uint32_t operation)
+{
+    struct door_ioc_backup_queue record = { .dibq_version = DOOR_ABI_VERSION,
+        .dibq_operation = operation, .dibq_source = source,
+        .dibq_target = target, .dibq_cookie = cookie };
+    return ((int)__door_syscall(DOOR_SC_BACKUP_QUEUE,
+        (long)(uintptr_t)&record, 0, 0, 0, 0));
+}
+
+int
+door_receive_backup_queue_create(int source, int target, uint64_t cookie)
+{
+    return (door_backup_queue(source, target, cookie, DOOR_BACKUP_QUEUE_MANUAL));
+}
+
+int
+door_callback_backup_queue_create(int source, int target, uint64_t cookie)
+{
+    return (door_backup_queue(source, target, cookie, DOOR_BACKUP_QUEUE_CALLBACK));
+}
+
+int
+door_receive_backup_queue_cancel(int token)
+{
+    return (door_backup_queue(token, -1, 0, DOOR_BACKUP_QUEUE_CANCEL));
+}
+
 int
 door_receive_backup_create(int fd)
 {

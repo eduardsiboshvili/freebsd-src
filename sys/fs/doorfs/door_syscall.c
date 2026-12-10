@@ -1107,6 +1107,37 @@ door_sys_reply_watch(struct thread *td, long value, long uptr)
 }
 
 static int
+door_sys_backup_queue(struct thread *td, unsigned long uptr)
+{
+    struct door_ioc_backup_queue arg;
+    int error, result = -1, previous;
+    error = door_sys_copyin(td, (void *)(uintptr_t)uptr, &arg, sizeof(arg));
+    if (error != 0)
+        return (error);
+    if (arg.dibq_version != DOOR_ABI_VERSION || arg.dibq_flags != 0 ||
+        arg.dibq_reserved != 0 || arg.dibq_source < 0 ||
+        arg.dibq_operation < DOOR_BACKUP_QUEUE_MANUAL ||
+        arg.dibq_operation > DOOR_BACKUP_QUEUE_CANCEL ||
+        (arg.dibq_operation == DOOR_BACKUP_QUEUE_CANCEL ?
+        (arg.dibq_target != -1 || arg.dibq_cookie != 0) : arg.dibq_target < 0))
+        return (EINVAL);
+    if ((td->td_proc->p_flag & P_PPWAIT) != 0)
+        return (EBUSY);
+    previous = sigdeferstop_impl(SIGDEFERSTOP_SILENT);
+    if (arg.dibq_operation == DOOR_BACKUP_QUEUE_CANCEL) {
+        error = door_backup_queue_cancel_fd(td, arg.dibq_source);
+        result = 0;
+    } else
+        error = door_backup_queue_create_fd(td, arg.dibq_source, arg.dibq_target,
+            arg.dibq_cookie, arg.dibq_operation == DOOR_BACKUP_QUEUE_CALLBACK, &result);
+    if (previous != SIGDEFERSTOP_VAL_NCHG)
+        sigallowstop_impl(previous);
+    if (error == 0)
+        td->td_retval[0] = result;
+    return (error);
+}
+
+static int
 door_sys_receive_backup(struct thread *td, long value, unsigned long uptr, unsigned op)
 {
     struct door_ioc_receive_backup status;
@@ -2709,6 +2740,8 @@ kern_door(struct thread *td, long op, long arg1, long arg2, long arg3,
         return (door_sys_callback_right(td, arg1, true));
     case DOOR_SC_CALLBACK_CONTROL:
         return (door_sys_callback_control(td, arg1, arg2));
+    case DOOR_SC_BACKUP_QUEUE:
+        return (door_sys_backup_queue(td, arg1));
     case DOOR_SC_CALLBACK_BACKUP_CREATE:
     case DOOR_SC_CALLBACK_BACKUP_CLAIM:
     case DOOR_SC_RECEIVE_BACKUP_CREATE:

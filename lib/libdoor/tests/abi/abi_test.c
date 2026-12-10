@@ -362,6 +362,8 @@ ATF_TC_BODY(compat_word_decode, tc)
     ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_FORWARD_OOL_CONSUME, words, &out), 0);
     ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
     ATF_REQUIRE_EQ(out.arg[1], 0);
+    ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_BACKUP_QUEUE, words, &out), 0);
+    ATF_REQUIRE_EQ((uint64_t)out.arg[0], (uint64_t)words[0]);
     ATF_REQUIRE_EQ(door_compat_decode(DOOR_SC_OOL_CONSUMEV, words, &out), 0);
     ATF_REQUIRE_EQ(out.arg[0], INT64_C(0xffffffff));
     ATF_REQUIRE_EQ(out.arg[1], 0);

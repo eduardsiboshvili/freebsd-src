@@ -530,6 +530,13 @@ int door_receive_claim_batch_lock(struct thread *, struct door **, uint32_t,
 void door_receive_claim_batch_commit(struct thread *, struct door_receive_backup *);
 void door_receive_claim_batch_unlock(struct thread *, struct door **, uint32_t,
     struct door *);
+int door_backup_queue_token_create_fd(struct thread *, int, bool, int *, struct file **);
+int door_backup_queue_create_fd(struct thread *, int, int, uint64_t, bool, int *);
+int door_backup_queue_cancel_fd(struct thread *, int);
+void door_backup_queue_source_locked(struct door *, bool);
+void door_backup_queue_target_dead(struct door *);
+int door_backup_queue_owner_lock(struct thread *, struct door *, struct door *);
+void door_backup_queue_owner_unlock(struct thread *, struct door *, struct door *);
 int door_receive_backup_claim_owner(struct door_receive_backup *, struct thread *);
 bool door_receive_backup_owner_exit_locked(struct door *);
 void door_receive_backup_notify_locked(struct door *);
@@ -676,6 +683,7 @@ int door_server_cred_bound(struct thread *, struct door_ioc_cred *);
 int door_client_file_install(struct thread *, struct door *, int *);
 int door_client_file_install_policy(struct thread *, struct door *, bool, int *);
 bool door_file_is_door(const struct file *);
+bool door_receive_backup_is_file(const struct file *);
 bool door_file_is_live(const struct file *);
 int door_file_clone(struct file *, struct file *, int, struct ucred *);
 int door_oneway_submit(struct door *, struct thread *, uint64_t, size_t);

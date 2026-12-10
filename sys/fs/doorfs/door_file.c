@@ -493,6 +493,7 @@ door_receive_backup_invalidate_locked(struct door *door, uint32_t state)
     if (backup == NULL)
         return;
     backup->state = state;
+    door_backup_queue_source_locked(door, false);
     door->d_receive_backup = NULL;
     if (backup->counted) {
         KASSERT(door->d_file_count != 0, ("backup file count underflow"));
@@ -530,6 +531,7 @@ door_receive_backup_owner_exit_locked(struct door *door)
             door->d_callback_pool_target = 0;
         door->d_cookie = 0;
     }
+    door_backup_queue_source_locked(door, true);
     return (true);
 }
 
@@ -659,8 +661,15 @@ static const struct fileops door_receive_backup_fileops = {
     .fo_fill_kinfo = door_receive_backup_kinfo, .fo_flags = DFLAG_PASSABLE,
 };
 
+bool
+door_receive_backup_is_file(const struct file *fp)
+{
+    return (fp != NULL && fp->f_ops == &door_receive_backup_fileops);
+}
+
 static int
-door_backup_create_fd(struct thread *td, int source_fd, int *result, bool callback)
+door_backup_create_fd(struct thread *td, int source_fd, int *result, bool callback,
+    struct file **pin)
 {
     static const cap_rights_t rights =
         CAP_RIGHTS_INITIALIZER(CAP_DOOR_ADMIN | CAP_DOOR_SERVICE);
@@ -742,7 +751,10 @@ door_backup_create_fd(struct thread *td, int source_fd, int *result, bool callba
         else
             *result = fd;
     }
-    fdrop(fp, td);
+    if (error == 0 && pin != NULL)
+        *pin = fp; /* Transfer the constructor pin, never recapture an FD slot. */
+    else
+        fdrop(fp, td);
 out:
     filecaps_free(&caps);
     fdrop(source, td);
@@ -752,13 +764,20 @@ out:
 int
 door_receive_backup_create_fd(struct thread *td, int source_fd, int *result)
 {
-    return (door_backup_create_fd(td, source_fd, result, false));
+    return (door_backup_create_fd(td, source_fd, result, false, NULL));
 }
 
 int
 door_callback_backup_create_fd(struct thread *td, int source_fd, int *result)
 {
-    return (door_backup_create_fd(td, source_fd, result, true));
+    return (door_backup_create_fd(td, source_fd, result, true, NULL));
+}
+
+int
+door_backup_queue_token_create_fd(struct thread *td, int source_fd, bool callback,
+    int *result, struct file **pin)
+{
+    return (door_backup_create_fd(td, source_fd, result, callback, pin));
 }
 
 static int

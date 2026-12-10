@@ -2164,3 +2164,38 @@ consume; partial snapshot preparation failures unwind without removing sources.
 Zero source_count adds no OOL resource. The record is input-only, with no copyout
 after commit. Existing sync/async CALL, reply, RETURN and forward consume APIs
 continue to accept one newly supplied range; batch versions remain separate work.
+
+.Sh BACKUP DELIVERY TO A SUPERVISOR QUEUE
+.Ft int
+.Fn door_receive_backup_queue_create "int source" "int supervisor" "uint64_t cookie"
+.Ft int
+.Fn door_callback_backup_queue_create "int source" "int supervisor" "uint64_t cookie"
+.Ft int
+.Fn door_receive_backup_queue_cancel "int backup"
+.Pp
+Queue registration creates the corresponding one-shot backup and returns a
+CLOEXEC backup observer descriptor. The caller must own source and have
+CAP_DOOR_ADMIN and CAP_DOOR_SERVICE. Supervisor must be a descriptor-capable
+manual endpoint in the same prison, accessed with CAP_DOOR_CALL.
+A request slot and a complete notification are reserved before success.
+A full supervisor queue returns EAGAIN without leaving a registration.
+Self and cross receive-right cycles return ELOOP.
+.Pp
+Owner loss publishes one message with a READY token descriptor and a32-byte
+door_backup_message_t payload: dbm_version, dbm_flags, dbm_cookie,
+dbm_endpoint and dbm_epoch. Version is DOOR_BACKUP_MESSAGE_VERSION; flags
+contains DOOR_BACKUP_MESSAGE_CALLBACK for callback sources. Credentials are
+those of the registering owner. The payload alone does not authenticate the
+sender; validate the application protocol and token authority.
+The message has no reply right. Direct manual tokens can be received with
+DOOR_RECEIVE_CLAIM_RIGHTS; callback tokens require explicit claim and local attach.
+.Pp
+Closing the observer alone does not cancel delivery. Cancel requires CAP_WRITE
+and returns zero if it prevents publication, or EALREADY once delivery has
+started, cancellation was already requested, or no queue registration exists.
+Reservation and private token-reference release occur asynchronously.
+Cancel does not disarm a backup still held by an external observer.
+Supervisor revoke/death cancels delivery; later policy tightening may reject it.
+An external observer retains the ordinary READY/watch/claim recovery path.
+Without any remaining holder, last READY token close revokes the source.
+No allocation or user copy is performed by the process-exit notification hook.

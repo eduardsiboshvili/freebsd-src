@@ -95,6 +95,9 @@ SRCS.reply_gc_test= reply_gc_test.c ../common/test_common.c
 ATF_TESTS_C+= receive_claim_test
 SRCS.receive_claim_test= receive_claim_test.c ../common/test_common.c
 
+ATF_TESTS_C+= backup_queue_test
+SRCS.backup_queue_test= backup_queue_test.c ../common/test_common.c
+
 .include <bsd.test.mk>
 
 # Refresh the generated manifest after the test list changes.
