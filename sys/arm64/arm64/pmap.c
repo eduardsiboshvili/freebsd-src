@@ -242,19 +242,8 @@ page_to_pmdp(vm_page_t m)
 	    pmap_l2_pindex(VM_PAGE_TO_PHYS(m)) - pmap_l2_pindex(seg->start));
 }
 
-#define	pa_to_pvh(pa)	(&(pa_to_pmdp(pa)->pv_page))
 #define	page_to_pvh(m)	(&(page_to_pmdp(m)->pv_page))
-
-#define	PHYS_TO_PV_LIST_LOCK(pa)	({			\
-	struct pmap_large_md_page *_pvd;			\
-	struct rwlock *_lock;					\
-	_pvd = _pa_to_pmdp(pa);					\
-	if (__predict_false(_pvd == NULL))			\
-		_lock = &pv_dummy_large.pv_lock;		\
-	else							\
-		_lock = &(_pvd->pv_lock);			\
-	_lock;							\
-})
+#define	pvd_to_pvh(pvd)	(&(pvd)->pv_page)
 
 static struct rwlock *
 VM_PAGE_TO_PV_LIST_LOCK(vm_page_t m)
@@ -277,8 +266,8 @@ VM_PAGE_TO_PV_LIST_LOCK(vm_page_t m)
 	}						\
 } while (0)
 
-#define	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa)		\
-			CHANGE_PV_LIST_LOCK(lockp, PHYS_TO_PV_LIST_LOCK(pa))
+#define	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd)		\
+			CHANGE_PV_LIST_LOCK(lockp, &(pvd)->pv_lock)
 
 #define	CHANGE_PV_LIST_LOCK_TO_VM_PAGE(lockp, m)	\
 			CHANGE_PV_LIST_LOCK(lockp, VM_PAGE_TO_PV_LIST_LOCK(m))
@@ -3208,11 +3197,14 @@ _pmap_alloc_l3(pmap_t pmap, vm_pindex_t ptepindex, struct rwlock **lockp)
 		 * and userspace memory as not executable from the kernel.
 		 * This has been done for the bootstrap L0 entries in
 		 * locore.S.
+		 * This only applies to stage1.
 		 */
-		if (pmap == kernel_pmap)
-			l0e |= TATTR_UXN_TABLE | TATTR_AP_TABLE_NO_EL0;
-		else
-			l0e |= TATTR_PXN_TABLE;
+		if (pmap->pm_stage == PM_STAGE1) {
+			if (pmap == kernel_pmap)
+				l0e |= TATTR_UXN_TABLE | TATTR_AP_TABLE_NO_EL0;
+			else
+				l0e |= TATTR_PXN_TABLE;
+		}
 		pmap_store(l0p, l0e);
 	} else if (ptepindex >= NUL2E) {
 		vm_pindex_t l0index, l1index;
@@ -4063,10 +4055,12 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
     struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	struct pv_chunk *pc;
 	pv_entry_t pv;
 	vm_offset_t va_last;
 	vm_page_t m;
+	uint64_t map;
 	int bit, field;
 
 	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
@@ -4074,17 +4068,18 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 	    ("pmap_pv_demote_l2: va is not 2mpage aligned"));
 	KASSERT((pa & L2_OFFSET) == 0,
 	    ("pmap_pv_demote_l2: pa is not 2mpage aligned"));
-	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa);
 
 	/*
 	 * Transfer the 2mpage's pv entry for this mapping to the first
 	 * page's pv list.  Once this transfer begins, the pv list lock
 	 * must not be released until the last pv entry is reinstantiated.
 	 */
-	pvh = pa_to_pvh(pa);
+	m = PHYS_TO_VM_PAGE(pa);
+	pvd = page_to_pmdp(m);
+	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
+	pvh = pvd_to_pvh(pvd);
 	pv = pmap_pvh_remove(pvh, pmap, va);
 	KASSERT(pv != NULL, ("pmap_pv_demote_l2: pv not found"));
-	m = PHYS_TO_VM_PAGE(pa);
 	TAILQ_INSERT_TAIL(&m->md.pv_list, pv, pv_next);
 	m->md.pv_gen++;
 	/* Instantiate the remaining Ln_ENTRIES - 1 pv entries. */
@@ -4094,9 +4089,10 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 		pc = TAILQ_FIRST(&pmap->pm_pvchunk);
 		KASSERT(!pc_is_full(pc), ("pmap_pv_demote_l2: missing spare"));
 		for (field = 0; field < _NPCM; field++) {
-			while (pc->pc_map[field]) {
-				bit = ffsl(pc->pc_map[field]) - 1;
-				pc->pc_map[field] &= ~(1ul << bit);
+			map = pc->pc_map[field];
+			while (map != 0) {
+				bit = ffsl(map) - 1;
+				map &= map - 1;
 				pv = &pc->pc_pventry[field * 64 + bit];
 				va += PAGE_SIZE;
 				pv->pv_va = va;
@@ -4105,9 +4101,12 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 			    ("pmap_pv_demote_l2: page %p is not managed", m));
 				TAILQ_INSERT_TAIL(&m->md.pv_list, pv, pv_next);
 				m->md.pv_gen++;
-				if (va == va_last)
+				if (va == va_last) {
+					pc->pc_map[field] = map;
 					goto out;
+				}
 			}
+			pc->pc_map[field] = 0;
 		}
 		TAILQ_REMOVE(&pmap->pm_pvchunk, pc, pc_list);
 		TAILQ_INSERT_TAIL(&pmap->pm_pvchunk, pc, pc_list);
@@ -4168,6 +4167,7 @@ pmap_pv_insert_l2(pmap_t pmap, vm_offset_t va, pd_entry_t l2e, u_int flags,
     struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	pv_entry_t pv;
 	vm_paddr_t pa;
 
@@ -4178,8 +4178,9 @@ pmap_pv_insert_l2(pmap_t pmap, vm_offset_t va, pd_entry_t l2e, u_int flags,
 		return (false);
 	pv->pv_va = va;
 	pa = PTE_TO_PHYS(l2e);
-	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa);
-	pvh = pa_to_pvh(pa);
+	pvd = pa_to_pmdp(pa);
+	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
+	pvh = pvd_to_pvh(pvd);
 	TAILQ_INSERT_TAIL(&pvh->pv_list, pv, pv_next);
 	pvh->pv_gen++;
 	return (true);
@@ -4264,6 +4265,7 @@ pmap_remove_l2(pmap_t pmap, pt_entry_t *l2, vm_offset_t sva, pd_entry_t l1e,
     bool demote_kl2e, struct spglist *free, struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	pt_entry_t old_l2;
 	vm_page_t m, ml3, mt;
 
@@ -4284,8 +4286,9 @@ pmap_remove_l2(pmap_t pmap, pt_entry_t *l2, vm_offset_t sva, pd_entry_t l1e,
 	pmap_resident_count_dec(pmap, L2_SIZE / PAGE_SIZE);
 	if (old_l2 & ATTR_SW_MANAGED) {
 		m = PTE_TO_VM_PAGE(old_l2);
-		pvh = page_to_pvh(m);
-		CHANGE_PV_LIST_LOCK_TO_VM_PAGE(lockp, m);
+		pvd = page_to_pmdp(m);
+		CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
+		pvh = pvd_to_pvh(pvd);
 		pmap_pvh_free(pvh, pmap, sva);
 		for (mt = m; mt < &m[L2_SIZE / PAGE_SIZE]; mt++) {
 			if (pmap_pte_dirty(pmap, old_l2))
@@ -5227,13 +5230,14 @@ pmap_pv_promote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
     struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	pv_entry_t pv;
 	vm_offset_t va_last;
 	vm_page_t m;
 
 	KASSERT((pa & L2_OFFSET) == 0,
 	    ("pmap_pv_promote_l2: pa is not 2mpage aligned"));
-	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa);
+	va = va & ~L2_OFFSET;
 
 	/*
 	 * Transfer the first page's pv entry for this mapping to the 2mpage's
@@ -5243,10 +5247,11 @@ pmap_pv_promote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 	 * mappings that is being promoted.
 	 */
 	m = PHYS_TO_VM_PAGE(pa);
-	va = va & ~L2_OFFSET;
+	pvd = page_to_pmdp(m);
+	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
 	pv = pmap_pvh_remove(&m->md, pmap, va);
 	KASSERT(pv != NULL, ("pmap_pv_promote_l2: pv not found"));
-	pvh = page_to_pvh(m);
+	pvh = pvd_to_pvh(pvd);
 	TAILQ_INSERT_TAIL(&pvh->pv_list, pv, pv_next);
 	pvh->pv_gen++;
 	/* Free the remaining NPTEPG - 1 pv entries. */
@@ -5958,8 +5963,9 @@ retry:
 		if ((pmap_load(l2) & ATTR_DESCR_MASK) == L2_BLOCK &&
 		    (l3 = pmap_demote_l2_locked(pmap, l2, va, &lock)) != NULL) {
 			l3 = &l3[pmap_l3_index(va)];
+			pde = l2;
 			if (ADDR_IS_USER(va)) {
-				mpte = PTE_TO_VM_PAGE(pmap_load(l2));
+				mpte = PTE_TO_VM_PAGE(pmap_load(pde));
 				mpte->ref_count++;
 			}
 			goto havel3;
@@ -7414,34 +7420,28 @@ pmap_copy_pages(vm_page_t ma[], vm_offset_t a_offset, vm_page_t mb[],
     vm_offset_t b_offset, int xfersize)
 {
 	void *a_cp, *b_cp;
-	vm_page_t m_a, m_b;
-	vm_paddr_t p_a, p_b;
+	vm_page_t pages[2];
+	void *vaddr[2];
 	vm_offset_t a_pg_offset, b_pg_offset;
 	int cnt;
+	bool mapped;
 
 	while (xfersize > 0) {
 		KASSERT(ADDR_IS_CANONICAL(a_offset),
 		    ("%s: Address not in canonical form: %lx", __func__, a_offset));
 
 		a_pg_offset = a_offset & PAGE_MASK;
-		m_a = ma[a_offset >> PAGE_SHIFT];
-		p_a = m_a->phys_addr;
+		pages[0] = ma[a_offset >> PAGE_SHIFT];
 		b_pg_offset = b_offset & PAGE_MASK;
-		m_b = mb[b_offset >> PAGE_SHIFT];
-		p_b = m_b->phys_addr;
+		pages[1] = mb[b_offset >> PAGE_SHIFT];
 		cnt = min(xfersize, PAGE_SIZE - a_pg_offset);
 		cnt = min(cnt, PAGE_SIZE - b_pg_offset);
-		if (__predict_false(!PHYS_IN_DMAP(p_a))) {
-			panic("!DMAP a %lx", p_a);
-		} else {
-			a_cp = (char *)PHYS_TO_DMAP(p_a) + a_pg_offset;
-		}
-		if (__predict_false(!PHYS_IN_DMAP(p_b))) {
-			panic("!DMAP b %lx", p_b);
-		} else {
-			b_cp = (char *)PHYS_TO_DMAP(p_b) + b_pg_offset;
-		}
+		mapped = pmap_map_io_transient(pages, vaddr, 2, false);
+		a_cp = (char *)vaddr[0] + a_pg_offset;
+		b_cp = (char *)vaddr[1] + b_pg_offset;
 		memcpy(b_cp, a_cp, cnt);
+		if (__predict_false(mapped))
+			pmap_unmap_io_transient(pages, vaddr, 2, false);
 		a_offset += cnt;
 		b_offset += cnt;
 		xfersize -= cnt;

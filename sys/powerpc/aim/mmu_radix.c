@@ -1088,6 +1088,24 @@ pmap_cache_bits(vm_memattr_t ma)
 	return (0);
 }
 
+static pt_entry_t mmu_radix_calc_wimg(vm_paddr_t pa, vm_memattr_t ma);
+
+/*
+ * The cache bits for mapping a page.  Device memory comes with the default
+ * attribute (VM_MEMATTR_DEVICE is the same value), which pmap_cache_bits()
+ * takes as cacheable memory; resolve it like the kernel mappings do.
+ * Managed pages are always RAM.
+ */
+static __inline pt_entry_t
+pmap_page_cache_bits(vm_page_t m)
+{
+
+	if ((m->oflags & VPO_UNMANAGED) == 0)
+		return (pmap_cache_bits(m->md.mdpg_cache_attrs));
+	return (mmu_radix_calc_wimg(VM_PAGE_TO_PHYS(m),
+	    m->md.mdpg_cache_attrs));
+}
+
 static void
 pmap_invalidate_page(pmap_t pmap, vm_offset_t start)
 {
@@ -2882,7 +2900,7 @@ mmu_radix_enter(pmap_t pmap, vm_offset_t va, vm_page_t m,
 		newpte |= PG_W;
 	if (va >= DMAP_MIN_ADDRESS)
 		newpte |= RPTE_EAA_P;
-	newpte |= pmap_cache_bits(m->md.mdpg_cache_attrs);
+	newpte |= pmap_page_cache_bits(m);
 	/*
 	 * Set modified bit gratuitously for writeable mappings if
 	 * the page is unmanaged. We do not want to take a fault
@@ -4116,7 +4134,7 @@ mmu_radix_object_init_pt(pmap_t pmap, vm_offset_t addr,
 		}
 
 		PMAP_LOCK(pmap);
-		for (pa = ptepa | pmap_cache_bits(ma);
+		for (pa = ptepa | mmu_radix_calc_wimg(ptepa, ma);
 		    pa < ptepa + size; pa += L3_PAGE_SIZE) {
 			pdpg = pmap_allocl3e(pmap, addr, NULL);
 			if (pdpg == NULL) {
@@ -4705,7 +4723,7 @@ mmu_radix_qenter(void *sva, vm_page_t *ma, int count)
 	attr_bits = RPTE_EAA_R | RPTE_EAA_W | RPTE_EAA_P | PG_M | PG_A;
 	va = (vm_offset_t)sva;
 	pte = kvtopte(va);
-	while (va < (vm_offset_t)sva + PAGE_SIZE * count) {
+	while (va < (vm_offset_t)sva + ptoa((vm_offset_t)count)) {
 		if (__predict_false((va & L3_PAGE_MASK) == 0))
 			pte = kvtopte(va);
 		MPASS(pte == pmap_pte(kernel_pmap, va));
@@ -4728,7 +4746,7 @@ mmu_radix_qenter(void *sva, vm_page_t *ma, int count)
 	}
 	if (__predict_false((oldpte & RPTE_VALID) != 0))
 		pmap_invalidate_range(kernel_pmap, (vm_offset_t)sva,
-		    (vm_offset_t)sva + count * PAGE_SIZE);
+		    (vm_offset_t)sva + ptoa((vm_offset_t)count));
 	else
 		ptesync();
 }
@@ -4744,7 +4762,7 @@ mmu_radix_qremove(void *sva, int count)
 	KASSERT(va >= VM_MIN_KERNEL_ADDRESS, ("usermode or dmap va %p", sva));
 
 	pte = kvtopte(va);
-	while (va < (vm_offset_t)sva + PAGE_SIZE * count) {
+	while (va < (vm_offset_t)sva + ptoa((vm_offset_t)count)) {
 		if (__predict_false((va & L3_PAGE_MASK) == 0))
 			pte = kvtopte(va);
 		pte_clear(pte);

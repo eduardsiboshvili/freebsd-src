@@ -26,6 +26,9 @@
 # should be listed in /usr/src/tools/build/mk/OptionalObsoleteFiles.inc
 # instead of in this file.
 #
+# Kernel modules should not be listed here as their paths vary and they
+# are automatically rotated out by installkernel.
+#
 # Before you commit changes to this file please check if any entries in
 # tools/build/mk/OptionalObsoleteFiles.inc can be removed. The following
 # command tells which files are listed more than once regardless of some
@@ -50,6 +53,17 @@
 #   -V OLD_FILES -V OLD_LIBS -V MOVED_LIBS -V OLD_DIRS check-old | \
 #   xargs -n1 | sort | uniq -d;
 # done
+
+# 20261213: Move jib and jng from share/examples/jails to usr.sbin
+OLD_FILES+=usr/share/examples/jails/jib
+OLD_FILES+=usr/share/examples/jails/jng
+
+# 20261211: Convert subr_unit test to an ATF test
+OLD_FILES+=usr/tests/sys/kern/subr_unit_test
+
+# 20261211: fwe(4) removed
+OLD_FILES+=usr/share/man/man4/fwe.4.gz
+OLD_FILES+=usr/share/man/man4/if_fwe.4.gz
 
 # 20261207: Removal of iflib mp_ring
 OLD_FILES+=usr/include/net/mp_ring.h
@@ -804,7 +818,6 @@ OLD_FILES+=usr/include/c++/v1/experimental/__config
 OLD_FILES+=usr/include/c++/v1/locale.h
 
 # 20260420: remove perfmon
-OLD_FILES+=boot/kernel/perfmon.ko
 OLD_FILES+=usr/share/man/man4/i386/perfmon.4.gz
 OLD_FILES+=usr/share/man/man4/perfmon.4.gz
 OLD_FILES+=usr/share/examples/perfmon/Makefile
@@ -1866,7 +1879,6 @@ OLD_FILES+=usr/share/man/man7/ffs.7.gz
 OLD_DIRS+=var/db/portsnap
 
 # 20240507: remove gbde
-OLD_FILES+=boot/kernel/geom_bde.ko
 OLD_FILES+=etc/rc.d/gbde
 OLD_FILES+=rescue/gbde
 OLD_FILES+=sbin/gbde

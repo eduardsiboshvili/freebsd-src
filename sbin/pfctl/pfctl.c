@@ -1117,7 +1117,7 @@ int
 pfctl_get_pool(int dev, struct pfctl_pool *pool, u_int32_t nr,
     u_int32_t ticket, int r_action, const char *anchorname, int which)
 {
-	struct pfioc_pooladdr pp;
+	struct pfctlioc_pooladdr pp;
 	struct pfctl_pooladdr *pa;
 	u_int32_t pnr, mpnr;
 	int ret;
@@ -1153,17 +1153,6 @@ pfctl_move_pool(struct pfctl_pool *src, struct pfctl_pool *dst)
 	while ((pa = TAILQ_FIRST(&src->list)) != NULL) {
 		TAILQ_REMOVE(&src->list, pa, entries);
 		TAILQ_INSERT_TAIL(&dst->list, pa, entries);
-	}
-}
-
-void
-pfctl_clear_pool(struct pfctl_pool *pool)
-{
-	struct pfctl_pooladdr *pa;
-
-	while ((pa = TAILQ_FIRST(&pool->list)) != NULL) {
-		TAILQ_REMOVE(&pool->list, pa, entries);
-		free(pa);
 	}
 }
 
@@ -1731,9 +1720,7 @@ pfctl_show_rules(int dev, char *path, int opts, enum pfctl_show format,
 		case PFCTL_SHOW_NOTHING:
 			break;
 		}
-		pfctl_clear_pool(&rule.rdr);
-		pfctl_clear_pool(&rule.nat);
-		pfctl_clear_pool(&rule.route);
+		pfctl_rule_clear_pools(&rule);
 	}
 	ret = pfctl_get_rules_info_h(pfh, &ri, PF_PASS, path);
 	if (ret != 0) {
@@ -1823,8 +1810,7 @@ pfctl_show_rules(int dev, char *path, int opts, enum pfctl_show format,
 		case PFCTL_SHOW_NOTHING:
 			break;
 		}
-		pfctl_clear_pool(&rule.rdr);
-		pfctl_clear_pool(&rule.nat);
+		pfctl_rule_clear_pools(&rule);
 	}
 
  error:
@@ -2635,8 +2621,7 @@ pfctl_load_rule(struct pfctl *pf, char *path, struct pfctl_rule *r, int depth)
 			printf(" -- rule was already present\n");
 	}
 	path[len] = '\0';
-	pfctl_clear_pool(&r->rdr);
-	pfctl_clear_pool(&r->nat);
+	pfctl_rule_clear_pools(r);
 	return (0);
 }
 

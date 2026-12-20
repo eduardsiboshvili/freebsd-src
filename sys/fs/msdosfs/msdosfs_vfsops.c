@@ -132,16 +132,17 @@ update_mp(struct mount *mp, struct thread *td)
 	void *dos, *win, *local;
 	int error, v;
 
+	KASSERT(pmp != NULL, ("update_mp: missing mnt_data"));
+
 	if (!vfs_getopt(mp->mnt_optnew, "kiconv", NULL, NULL)) {
 		if (msdosfs_iconv != NULL) {
-			error = vfs_getopt(mp->mnt_optnew,
-			    "cs_win", &win, NULL);
+			win = vfs_getopts(mp->mnt_optnew, "cs_win", &error);
 			if (!error)
-				error = vfs_getopt(mp->mnt_optnew,
-				    "cs_local", &local, NULL);
+				local = vfs_getopts(mp->mnt_optnew,
+				    "cs_local", &error);
 			if (!error)
-				error = vfs_getopt(mp->mnt_optnew,
-				    "cs_dos", &dos, NULL);
+				dos = vfs_getopts(mp->mnt_optnew,
+				    "cs_dos", &error);
 			if (!error) {
 				msdosfs_iconv->open(win, local, &pmp->pm_u2w);
 				msdosfs_iconv->open(local, win, &pmp->pm_w2u);
@@ -253,14 +254,23 @@ msdosfs_mount(struct mount *mp)
 		    vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0)) {
 			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
 				return (error);
-			error = vfs_write_suspend_umnt(mp);
-			if (error != 0)
+			error = vfs_write_suspend_umnt(mp, 0);
+			if (error != 0) {
+				vn_finished_write(mp);
 				return (error);
+			}
 
 			flags = WRITECLOSE;
 			if (mp->mnt_flag & MNT_FORCE)
 				flags |= FORCECLOSE;
 			error = vflush(mp, 0, flags, td);
+			/*
+			 * vflush() fsyncs each vnode before reclaiming
+			 * it.  Flush what was left on devvp after the
+			 * last one, and FSInfo.
+			 */
+			if (error == 0)
+				error = VFS_SYNC(mp, MNT_WAIT);
 			if (error != 0) {
 				vfs_write_resume(mp, 0);
 				return (error);
@@ -352,7 +362,8 @@ msdosfs_mount(struct mount *mp)
 	 * Not an update, or updating the name: look up the name
 	 * and verify that it refers to a sensible disk device.
 	 */
-	if (vfs_getopt(mp->mnt_optnew, "from", (void **)&from, NULL))
+	from = vfs_getopts(mp->mnt_optnew, "from", &error);
+	if (from == NULL)
 		return (EINVAL);
 	NDINIT(&ndp, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, from);
 	error = namei(&ndp);
@@ -418,9 +429,9 @@ msdosfs_mount(struct mount *mp)
  * entry that starts with 0x00).
  */
 static int
-rootdir_free(struct msdosfsmount* pmp)
+rootdir_free(struct msdosfsmount* pmp, int *ffreep)
 {
-	struct buf *bp;
+	struct buf *bp = NULL;
 	struct direntry *dep;
 	u_long readsize;
 	int dirclu;
@@ -428,6 +439,7 @@ rootdir_free(struct msdosfsmount* pmp)
 	int dirmax;
 	int dirleft;
 	int ffree;
+	int error;
 
 	dirclu = pmp->pm_rootdirblk;
 
@@ -457,12 +469,14 @@ rootdir_free(struct msdosfsmount* pmp)
 		printf("rootdir_free: dirclu=%d dirleft=%d readsize=%lu\n",
 		       dirclu, dirleft, readsize);
 #endif
-		if (bread(pmp->pm_devvp, dirclu, readsize, NOCRED, &bp) != 0) {
-			printf("rootdir_free: read error\n");
+		error = bread(pmp->pm_devvp, dirclu, readsize, NOCRED, &bp);
+		if (error != 0) {
+			printf("rootdir_free: read error %d\n", error);
 			if (bp != NULL)
 				brelse(bp);
-			return (-1);
+			return (error);
 		}
+
 		dirmax = readsize / sizeof(struct direntry);
 		for (diridx = 0; diridx < dirmax && dirleft > 0;
 		     diridx++, dirleft--) {
@@ -496,7 +510,9 @@ rootdir_free(struct msdosfsmount* pmp)
 		bp = NULL;
 		dirclu += readsize / DEV_BSIZE;
 	}
-	return (ffree);
+
+	*ffreep = ffree;
+	return (0);
 }
 
 static int
@@ -512,6 +528,7 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 	struct byte_bpb710 *b710;
 	uint8_t SecPerClust;
 	u_long clusters;
+	off_t mediasize;
 	int ronly, error;
 	struct g_consumer *cp;
 	struct bufobj *bo;
@@ -520,27 +537,25 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 	pmp = NULL;
 	ronly = (mp->mnt_flag & MNT_RDONLY) != 0;
 
-	devvp = mntfs_allocvp(mp, odevvp);
-	dev = devvp->v_rdev;
-	if (atomic_cmpset_acq_ptr((uintptr_t *)&dev->si_mountpt, 0,
-	    (uintptr_t)mp) == 0) {
-		mntfs_freevp(devvp);
-		return (EBUSY);
-	}
-	g_topology_lock();
-	error = g_vfs_open(devvp, &cp, "msdosfs", ronly ? 0 : 1);
-	g_topology_unlock();
-	if (error != 0) {
-		atomic_store_rel_ptr((uintptr_t *)&dev->si_mountpt, 0);
-		mntfs_freevp(devvp);
+	error = g_vfs_mount_open(mp, odevvp, "msdosfs", ronly ? 0 : 1,
+	    &devvp, &cp);
+	if (error != 0)
 		return (error);
-	}
-	dev_ref(dev);
+	dev = devvp->v_rdev;
 	bo = &devvp->v_bufobj;
-	BO_LOCK(&odevvp->v_bufobj);
-	odevvp->v_bufobj.bo_flag |= BO_NOBUFS;
-	BO_UNLOCK(&odevvp->v_bufobj);
 	VOP_UNLOCK(devvp);
+	/*
+	 * Save the media size for the check against the BPB below.  That
+	 * check runs with the boot sector buffer held, and the topology lock
+	 * cannot be taken while holding a buffer lock.
+	 */
+	g_topology_lock();
+	mediasize = cp->provider != NULL ? cp->provider->mediasize : 0;
+	g_topology_unlock();
+	if (mediasize == 0) {
+		error = ENXIO;
+		goto error_exit;
+	}
 	if (dev->si_iosize_max != 0)
 		mp->mnt_iosize_max = dev->si_iosize_max;
 	if (mp->mnt_iosize_max > maxphys)
@@ -667,7 +682,7 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 	if ((off_t)pmp->pm_HugeSectors * pmp->pm_BytesPerSec <
 	    pmp->pm_HugeSectors /* overflow */ ||
 	    (off_t)pmp->pm_HugeSectors * pmp->pm_BytesPerSec >
-	    cp->provider->mediasize /* past end of vol */) {
+	    mediasize /* past end of vol */) {
 		error = EINVAL;
 		goto error_exit;
 	}
@@ -834,20 +849,20 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 	/*
 	 * Finish up.
 	 */
+	if (FAT32(pmp)) {
+		pmp->pm_rootdirfree = 0;
+	} else {
+		error = rootdir_free(pmp, &pmp->pm_rootdirfree);
+		if (error != 0)
+			goto error_exit;
+	}
+
 	if (ronly)
 		pmp->pm_flags |= MSDOSFSMNT_RONLY;
 	else {
 		if ((error = markvoldirty(pmp, 1)) != 0)
 			goto error_exit;
 		pmp->pm_fmod = 1;
-	}
-
-	if (FAT32(pmp)) {
-		pmp->pm_rootdirfree = 0;
-	} else {
-		pmp->pm_rootdirfree = rootdir_free(pmp);
-		if (pmp->pm_rootdirfree < 0)
-			goto error_exit;
 	}
 
 	mp->mnt_data =  pmp;
@@ -863,22 +878,13 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 error_exit:
 	if (bp != NULL)
 		brelse(bp);
-	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
-	if (cp != NULL)
-		g_vfs_close_unlocked(cp);
+	g_vfs_mount_close(odevvp, cp);
 	if (pmp != NULL) {
 		lockdestroy(&pmp->pm_fatlock);
 		free(pmp->pm_inusemap, M_MSDOSFSFAT);
 		free(pmp, M_MSDOSFSMNT);
 		mp->mnt_data = NULL;
 	}
-	BO_LOCK(&odevvp->v_bufobj);
-	odevvp->v_bufobj.bo_flag &= ~BO_NOBUFS;
-	BO_UNLOCK(&odevvp->v_bufobj);
-	atomic_store_rel_ptr((uintptr_t *)&dev->si_mountpt, 0);
-	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
-	mntfs_freevp(devvp);
-	dev_rel(dev);
 	return (error);
 }
 
@@ -897,7 +903,7 @@ msdosfs_unmount(struct mount *mp, int mntflags)
 	susp = (pmp->pm_flags & MSDOSFSMNT_RONLY) == 0;
 
 	if (susp) {
-		error = vfs_write_suspend_umnt(mp);
+		error = vfs_write_suspend_umnt(mp, 0);
 		if (error != 0)
 			return (error);
 	}
@@ -954,18 +960,8 @@ msdosfs_unmount(struct mount *mp, int mntflags)
 	if (susp)
 		vfs_write_resume(mp, VR_START_WRITE);
 
-	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
-	vn_lock(pmp->pm_devvp, LK_EXCLUSIVE | LK_RETRY);
-	g_topology_lock();
-	g_vfs_close(pmp->pm_cp);
-	g_topology_unlock();
-	BO_LOCK(&pmp->pm_odevvp->v_bufobj);
-	pmp->pm_odevvp->v_bufobj.bo_flag &= ~BO_NOBUFS;
-	BO_UNLOCK(&pmp->pm_odevvp->v_bufobj);
-	atomic_store_rel_ptr((uintptr_t *)&pmp->pm_dev->si_mountpt, 0);
-	mntfs_freevp(pmp->pm_devvp);
+	g_vfs_mount_close(pmp->pm_odevvp, pmp->pm_cp);
 	vrele(pmp->pm_odevvp);
-	dev_rel(pmp->pm_dev);
 	free(pmp->pm_inusemap, M_MSDOSFSFAT);
 	lockdestroy(&pmp->pm_fatlock);
 	free(pmp, M_MSDOSFSMNT);
@@ -1103,9 +1099,22 @@ msdosfs_sync(struct mount *mp, int waitfor)
 	struct thread *td;
 	struct denode *dep;
 	struct msdosfsmount *pmp = VFSTOMSDOSFS(mp);
-	int error, allerror = 0;
+	int error, allerror = 0, lkflags;
+	bool suspend;
 
 	td = curthread;
+
+	/*
+	 * Suspension needs the same as MNT_WAIT: all writes done,
+	 * including those started by the MNT_NOWAIT pass of
+	 * vfs_write_suspend().
+	 */
+	suspend = waitfor == MNT_SUSPEND;
+	if (suspend)
+		waitfor = MNT_WAIT;
+	lkflags = LK_EXCLUSIVE | LK_INTERLOCK;
+	if (waitfor != MNT_WAIT)
+		lkflags |= LK_NOWAIT;
 
 	/*
 	 * If we ever switch to not updating all of the FATs all the time,
@@ -1131,11 +1140,12 @@ loop:
 		if ((dep->de_flag &
 		    (DE_ACCESS | DE_CREATE | DE_UPDATE | DE_MODIFIED)) == 0 &&
 		    (vp->v_bufobj.bo_dirty.bv_cnt == 0 ||
-		    waitfor == MNT_LAZY)) {
+		    waitfor == MNT_LAZY) &&
+		    (waitfor != MNT_WAIT || vp->v_bufobj.bo_numoutput == 0)) {
 			VI_UNLOCK(vp);
 			continue;
 		}
-		error = vget(vp, LK_EXCLUSIVE | LK_NOWAIT | LK_INTERLOCK);
+		error = vget(vp, lkflags);
 		if (error) {
 			if (error == ENOENT) {
 				MNT_VNODE_FOREACH_ALL_ABORT(mp, nvp);
@@ -1164,7 +1174,7 @@ loop:
 	if (error != 0)
 		allerror = error;
 
-	if (allerror == 0 && waitfor == MNT_SUSPEND) {
+	if (allerror == 0 && suspend) {
 		MNT_ILOCK(mp);
 		mp->mnt_kern_flag |= MNTK_SUSPEND2 | MNTK_SUSPENDED;
 		MNT_IUNLOCK(mp);

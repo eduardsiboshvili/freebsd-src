@@ -179,8 +179,8 @@ sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	 */
 	ksi->ksi_info.si_signo = ksi->ksi_signo;
 	ksi->ksi_info.si_addr =
-	    (void *)((tf->exc == EXC_DSI || tf->exc == EXC_DSE) ? 
-	    tf->dar : tf->srr0);
+	    (void *)((tf->exc == EXC_DSI || tf->exc == EXC_DSE ||
+	    tf->exc == EXC_ALI) ? tf->dar : tf->srr0);
 
 	#ifdef COMPAT_FREEBSD32
 	if (SV_PROC_FLAG(p, SV_ILP32)) {
@@ -415,6 +415,7 @@ grab_mcontext(struct thread *td, mcontext_t *mcp, int flags)
 	if (flags & GET_MC_CLEAR_RET) {
 		mcp->mc_gpr[3] = 0;
 		mcp->mc_gpr[4] = 0;
+		mcp->mc_cr &= ~0x10000000;	/* Unset summary overflow */
 	}
 
 	/*
@@ -702,7 +703,7 @@ cpu_update_pcb(struct thread *td)
 /*
  * Set set up registers on exec.
  */
-void
+int
 exec_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 {
 	struct trapframe	*tf;
@@ -745,10 +746,11 @@ exec_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 	tf->srr1 = psl_userset | PSL_FE_DFLT;
 	cleanup_power_extras(td);
 	reset_power_extras(td->td_pcb);
+	return (0);
 }
 
 #ifdef COMPAT_FREEBSD32
-void
+int
 ppc32_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 {
 	struct trapframe	*tf;
@@ -771,6 +773,7 @@ ppc32_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 	tf->srr1 = psl_userset32 | PSL_FE_DFLT;
 	cleanup_power_extras(td);
 	reset_power_extras(td->td_pcb);
+	return (0);
 }
 #endif
 
@@ -900,7 +903,7 @@ grab_mcontext32(struct thread *td, mcontext32_t *mcp, int flags)
 	mcp->mc_vers = mcp64.mc_vers;
 	mcp->mc_flags = mcp64.mc_flags;
 	mcp->mc_onstack = mcp64.mc_onstack;
-	mcp->mc_len = mcp64.mc_len;
+	mcp->mc_len = sizeof(*mcp);
 	memcpy(mcp->mc_avec,mcp64.mc_avec,sizeof(mcp64.mc_avec));
 	memcpy(mcp->mc_av,mcp64.mc_av,sizeof(mcp64.mc_av));
 	for (i = 0; i < 42; i++)
@@ -919,7 +922,7 @@ get_mcontext32(struct thread *td, mcontext32_t *mcp, int flags)
 	error = grab_mcontext32(td, mcp, flags);
 	if (error == 0) {
 		PROC_LOCK(curthread->td_proc);
-		mcp->mc_onstack = sigonstack(td->td_frame->fixreg[1]);
+		mcp->mc_onstack = sigonstack(cpu_getstack(td));
 		PROC_UNLOCK(curthread->td_proc);
 	}
 
@@ -932,10 +935,13 @@ set_mcontext32(struct thread *td, mcontext32_t *mcp)
 	mcontext_t mcp64;
 	int i, error;
 
+	if (mcp->mc_len != sizeof(*mcp))
+		return (EINVAL);
+
 	mcp64.mc_vers = mcp->mc_vers;
 	mcp64.mc_flags = mcp->mc_flags;
 	mcp64.mc_onstack = mcp->mc_onstack;
-	mcp64.mc_len = mcp->mc_len;
+	mcp64.mc_len = sizeof(mcp64);
 	memcpy(mcp64.mc_avec,mcp->mc_avec,sizeof(mcp64.mc_avec));
 	memcpy(mcp64.mc_av,mcp->mc_av,sizeof(mcp64.mc_av));
 	for (i = 0; i < 42; i++)
@@ -1316,11 +1322,11 @@ ppc_instr_emulate(struct trapframe *frame, struct thread *td)
 		return (0);
 	} else if ((instr & XFX) == 0x7c0002a6) {	/* mfspr */
 		rs = (instr &  0x3e00000) >> 21;
-		spr = (instr & 0x1ff800) >> 16;
+		spr = (((instr >> 11) & 0x1f) << 5) | ((instr >> 16) & 0x1f);
 		return emulate_mfspr(spr, rs, frame);
 	} else if ((instr & XFX) == 0x7c0003a6) {	/* mtspr */
 		rs = (instr &  0x3e00000) >> 21;
-		spr = (instr & 0x1ff800) >> 16;
+		spr = (((instr >> 11) & 0x1f) << 5) | ((instr >> 16) & 0x1f);
 		return emulate_mtspr(spr, rs, frame);
 	} else if ((instr & 0xfc000ffe) == 0x7c0004ac) {	/* various sync */
 		powerpc_sync(); /* Do a heavy-weight sync */

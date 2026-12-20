@@ -18,6 +18,12 @@ ATF_TESTS_C+=	kern_copyin
 ATF_TESTS_C+=	kern_descrip_test
 # One test modifies the maxfiles limit, which can cause spurious test failures.
 TEST_METADATA.kern_descrip_test+= is_exclusive="true"
+.if ${MACHINE_ARCH:M*64*}
+# Don't build kexec tests for 32-bit archs
+ATF_TESTS_C+=	kexec_test
+# Stages a kernel image, which is global state.
+TEST_METADATA.kexec_test+= is_exclusive="true"
+.endif
 PLAIN_TESTS_C+=	execve_overflow
 ATF_TESTS_C+=	exterr_test
 ATF_TESTS_C+=	fdgrowtable_test
@@ -57,11 +63,12 @@ ATF_TESTS_C+=	socket_accf
 ATF_TESTS_C+=	socket_msg_trunc
 ATF_TESTS_C+=	socket_msg_waitall
 ATF_TESTS_C+=	socket_splice
+ATF_TESTS_C+=	stop_sleep
 TEST_METADATA.sigwait+=	is_exclusive="true"
 .if ${MACHINE_ARCH} != "i386" && ${MACHINE_ARCH:Mpowerpc*} == ""
 ATF_TESTS_C+=	subr_physmem_test
 .endif
-PLAIN_TESTS_C+=	subr_unit_test
+ATF_TESTS_C+=	subr_unit
 ATF_TESTS_C+=	sysctl_kern_proc
 ATF_TESTS_C+=	sys_getrandom
 ATF_TESTS_C+=	timerfd
@@ -150,10 +157,10 @@ CFLAGS.subr_physmem.c+=	-D_WANT_FREEBSD_BITSET
 SRCS.subr_physmem_test+= subr_physmem_test.c subr_physmem.c
 
 # subr_unit.c contains functions whose prototypes lie in headers that cannot be
-# included in userland.  But as far as subr_unit_test goes, they're effectively
+# included in userland.  But as far as subr_unit goes, they're effectively
 # static.  So it's ok to disable -Wmissing-prototypes for this program.
 CFLAGS.subr_unit.c+=	-Wno-missing-prototypes
-SRCS.subr_unit_test+=	subr_unit.c
+CFLAGS.subr_unit.c+=	-DATF_TESTS
 
 CFLAGS.exterr_test+=	-I${SRCTOP}/tests
 CFLAGS.pdwait+=		-I${SRCTOP}/tests

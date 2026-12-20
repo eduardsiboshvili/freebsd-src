@@ -127,6 +127,7 @@ SUBDIR=	\
 	firewire \
 	firmware \
 	flash \
+	${_ftcam} \
 	${_ftgpio} \
 	${_ftwd} \
 	fusefs \
@@ -177,6 +178,7 @@ SUBDIR=	\
 	${_igc} \
 	imgact_binmisc \
 	${_imx} \
+	${_intel_cpu_cstate} \
 	${_intel_pmc} \
 	${_intelspi} \
 	${_io} \
@@ -193,6 +195,7 @@ SUBDIR=	\
 	ip6_mroute_mod \
 	ip_mroute_mod \
 	${_ips} \
+	ir \
 	${_ipsec} \
 	${_ipw} \
 	${_ipwfw} \
@@ -550,6 +553,10 @@ SUBDIR+=	linux_ntsync
 .endif
 .if ${MACHINE_CPUARCH} == "amd64"
 SUBDIR+=	linux
+SUBDIR+=	filemon_linux
+.endif
+.if ${MACHINE_CPUARCH} == "amd64"
+SUBDIR+=	filemon_linux32
 .endif
 .if ${MACHINE_CPUARCH} == "amd64"
 _apex=		apex
@@ -622,6 +629,10 @@ _vmware=	vmware
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
     ${MACHINE_ARCH} == "armv7" || ${MACHINE_ARCH:Mpowerpc64*} != ""
 _ossl=		ossl
+.endif
+
+.if ${MACHINE_ARCH} == "powerpc64le"
+_aq=		aq
 .endif
 
 # MAC framework
@@ -798,6 +809,7 @@ _em=		em
 _enic=		enic
 _et=		et
 _exca=		exca
+_ftcam=		ftcam
 _ftgpio=	ftgpio
 _ftwd=		ftwd
 _hfsts=		hfsts
@@ -814,6 +826,7 @@ _hyperv=	hyperv
 _iavf=		iavf
 _ichwd=		ichwd
 _ida=		ida
+_intel_cpu_cstate=	intel_cpu_cstate
 _intel_pmc=	intel_pmc
 _intelspi=	intelspi
 _io=		io

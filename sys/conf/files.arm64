@@ -140,6 +140,7 @@ arm64/vmm/vmm_instruction_emul.c		optional vmm
 arm64/vmm/vmm_arm64.c				optional vmm
 arm64/vmm/vmm_reset.c				optional vmm
 arm64/vmm/vmm_handlers.c			optional vmm
+arm64/vmm/vmm_sys_regs.c			optional vmm
 arm64/vmm/vmm_call.S				optional vmm
 arm64/vmm/hyp_genassym.c			optional vmm		\
 	dependency  "offset.inc"					\
@@ -481,6 +482,7 @@ dev/mbox/mbox_if.m				optional soc_brcm_bcm2837
 dev/mmc/host/dwmmc_altera.c			optional dwmmc dwmmc_altera fdt
 dev/mmc/host/dwmmc_hisi.c			optional dwmmc dwmmc_hisi fdt
 dev/mmc/host/dwmmc_rockchip.c			optional dwmmc rk_dwmmc fdt
+dev/mmc/host/mtk_msdc.c				optional mtk_msdc mmc fdt | mtk_msdc mmccam fdt
 
 dev/neta/if_mvneta_fdt.c			optional neta fdt
 dev/neta/if_mvneta.c				optional neta mdio mii fdt
@@ -565,7 +567,7 @@ arm/allwinner/a31_dmac.c			optional a31_dmac fdt
 arm/allwinner/a33_codec.c			optional fdt sound a33_codec
 arm/allwinner/a64/sun50i_a64_acodec.c		optional fdt sound a64_codec
 arm/allwinner/sunxi_dma_if.m			optional a31_dmac
-arm/allwinner/aw_cir.c				optional evdev aw_cir fdt
+arm/allwinner/aw_cir.c				optional aw_cir ir fdt
 arm/allwinner/aw_gpio.c				optional gpio aw_gpio fdt
 arm/allwinner/aw_i2s.c				optional fdt sound aw_i2s
 arm/allwinner/aw_mmc.c				optional mmc aw_mmc fdt | mmccam aw_mmc fdt
@@ -770,7 +772,7 @@ tegra210_xusb_fw.c				optional tegra210_xusb_fw	\
 tegra210_xusb.fwo				optional tegra210_xusb_fw	\
 	dependency	"tegra210_xusb.fw"					\
 	compile-with	"${NORMAL_FWO}"						\
-	no-implicit-rule							\
+	no-ctfconvert no-implicit-rule						\
 	clean		"tegra210_xusb.fwo"
 
 tegra210_xusb.fw				optional tegra210_xusb_fw	\

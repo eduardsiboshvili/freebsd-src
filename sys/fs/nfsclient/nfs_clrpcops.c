@@ -244,14 +244,20 @@ int nfs_pnfsio(task_fn_t *, void *);
  * nfs null call from vfs.
  */
 int
-nfsrpc_null(vnode_t vp, struct ucred *cred, NFSPROC_T *p)
+nfsrpc_nullnovp(struct nfsmount *nmp, struct ucred *cred, NFSPROC_T *p)
 {
-	int error;
+	int error, vers = NFS_VER2;
 	struct nfsrv_descript nfsd, *nd = &nfsd;
 
-	NFSCL_REQSTART(nd, NFSPROC_NULL, vp, NULL);
-	error = nfscl_request(nd, vp, p, cred);
-	if (nd->nd_repstat && !error)
+	nfscl_reqstart(nd, NFSPROC_NULL, nmp, NULL, 0, NULL, NULL, 0, 0,
+	    cred);
+	if ((nd->nd_flag & ND_NFSV4) != 0)
+		vers = NFS_VER4;
+	else if ((nd->nd_flag & ND_NFSV3) != 0)
+		vers = NFS_VER3;
+	error = newnfs_request(nd, nmp, NULL, &nmp->nm_sockreq, NULL, p, cred,
+	    NFS_PROG, vers, NULL, 1, NULL, NULL);
+	if (nd->nd_repstat != 0 && error == 0)
 		error = nd->nd_repstat;
 	m_freem(nd->nd_mrep);
 	return (error);
@@ -5045,6 +5051,8 @@ nfsrpc_statfs(vnode_t vp, struct nfsstatfs *sbp, struct nfsfsinfo *fsp,
 			NFSROOTFS_GETATTRBIT(&attrbits);
 		else
 			NFSSTATFS_GETATTRBIT(&attrbits);
+		if (nmp->nm_minorvers >= NFSV42_MINORVERSION)
+			NFSSETBIT_ATTRBIT(&attrbits, NFSATTRBIT_CLONEBLKSIZE);
 		(void) nfsrv_putattrbit(nd, &attrbits);
 		nd->nd_flag |= ND_USEGSSNAME;
 		error = nfscl_request(nd, vp, p, cred);
@@ -5150,8 +5158,10 @@ nfsrpc_pathconf(vnode_t vp, struct nfsv3_pathconf *pc, bool *has_namedattrp,
 		 */
 		NFSCL_REQSTART(nd, NFSPROC_GETATTR, vp, cred);
 		NFSPATHCONF_GETATTRBIT(&attrbits);
-		if (nmp->nm_minorvers >= NFSV42_MINORVERSION)
+		if (nmp->nm_minorvers >= NFSV42_MINORVERSION) {
+			NFSSETBIT_ATTRBIT(&attrbits, NFSATTRBIT_CLONEBLKSIZE);
 			NFSSETBIT_ATTRBIT(&attrbits, NFSATTRBIT_ACLTRUEFORM);
+		}
 		(void) nfsrv_putattrbit(nd, &attrbits);
 		nd->nd_flag |= ND_USEGSSNAME;
 		error = nfscl_request(nd, vp, p, cred);
@@ -5539,7 +5549,7 @@ nfsrpc_setaclrpc(struct vnode *vp, struct ucred *cred, NFSPROC_T *p,
 		NFSSETBIT_ATTRBIT(&attrbits, NFSATTRBIT_POSIXDEFAULTACL);
 	(void)nfsv4_fillattr(nd, vp->v_mount, vp, aclp, NULL, NULL, 0,
 	    &attrbits, NULL, NULL, 0, 0, 0, 0, (uint64_t)0, NULL, false,
-	    false, false, 0, NULL, false);
+	    false, false, 0, NULL, false, false);
 	error = nfscl_request(nd, vp, p, cred);
 	if (error)
 		return (error);

@@ -80,6 +80,7 @@
 #include "mem.h"
 #include "pci_emul.h"
 #include "snapshot.h"
+#include "tpm_device.h"
 
 #include <libxo/xo.h>
 #include <ucl.h>
@@ -657,12 +658,16 @@ static int
 vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 		     const size_t len, const size_t totalmem, const bool op_wr)
 {
-	int rc;
+	int error, rc;
 	size_t part_done, todo, rem;
 	ssize_t done;
 	bool show_progress;
 	pthread_t spinner_th;
-	struct spinner_info *si;
+	struct spinner_info si = {
+		.crtval = &part_done,
+		.maxval = foff + len,
+		.total = totalmem,
+	};
 
 	if (lseek(snapfd, foff, SEEK_SET) < 0) {
 		perror("Failed to change file offset");
@@ -675,15 +680,10 @@ vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 
 	part_done = foff;
 	rem = len;
+	error = 0;
 
 	if (show_progress) {
-		si = &(struct spinner_info) {
-			.crtval = &part_done,
-			.maxval = foff + len,
-			.total = totalmem
-		};
-
-		rc = pthread_create(&spinner_th, 0, snapshot_spinner_cb, si);
+		rc = pthread_create(&spinner_th, 0, snapshot_spinner_cb, &si);
 		if (rc) {
 			perror("Unable to create spinner thread");
 			show_progress = false;
@@ -701,8 +701,12 @@ vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 		else
 			done = read(snapfd, src, todo);
 		if (done < 0) {
-			perror("Failed to write in file");
-			return (-1);
+			if (op_wr)
+				perror("Failed to write to file");
+			else
+				perror("Failed to read from file");
+			error = -1;
+			break;
 		}
 
 		src = (uint8_t *)src + done;
@@ -711,12 +715,14 @@ vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 	}
 
 	if (show_progress) {
+		if (error != 0)
+			pthread_cancel(spinner_th);
 		rc = pthread_join(spinner_th, NULL);
 		if (rc)
 			perror("Unable to end spinner thread");
 	}
 
-	return (0);
+	return (error);
 }
 
 static size_t
@@ -1099,6 +1105,11 @@ vm_can_snapshot_devices(void)
 		}
 	}
 
+	if (!tpm_can_snapshot()) {
+		EPRINTLN("tpm does not support checkpointing");
+		return (false);
+	}
+
 	return (true);
 }
 
@@ -1243,6 +1254,7 @@ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
 	char *meta_filename = NULL;
 	char *kdata_filename = NULL;
 	FILE *meta_file = NULL;
+	bool vcpus_paused = false;
 
 	/* Reject unsupported devices before creating files or touching RAM. */
 	if (!vm_can_snapshot_devices())
@@ -1298,6 +1310,7 @@ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
 	}
 
 	vm_vcpu_pause(ctx);
+	vcpus_paused = true;
 
 	ret = vm_pause_devices();
 	if (ret != 0) {
@@ -1334,16 +1347,49 @@ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
 		goto done;
 	}
 
-	xo_finish_h(xop);
+	if (xo_finish_h(xop) < 0 || ferror(meta_file)) {
+		fprintf(stderr, "Failed to write metadata file.\n");
+		error = -1;
+		goto done;
+	}
+
+	xo_destroy(xop);
+	xop = NULL;
+
+	ret = fclose(meta_file);
+	meta_file = NULL;
+	if (ret != 0) {
+		perror("Failed to close metadata file");
+		error = -1;
+		goto done;
+	}
+
+	ret = close(kdata_fd);
+	kdata_fd = -1;
+	if (ret != 0) {
+		perror("Failed to close kernel data snapshot file");
+		error = -1;
+		goto done;
+	}
+
+	ret = close(fd_checkpoint);
+	fd_checkpoint = -1;
+	if (ret != 0) {
+		perror("Failed to close checkpoint file");
+		error = -1;
+		goto done;
+	}
 
 	if (stop_vm)
 		goto out;
 
 done:
-	ret = vm_resume_devices();
-	if (ret != 0)
-		fprintf(stderr, "Could not resume devices\r\n");
-	vm_vcpu_resume(ctx);
+	if (vcpus_paused) {
+		ret = vm_resume_devices();
+		if (ret != 0)
+			fprintf(stderr, "Could not resume devices\r\n");
+		vm_vcpu_resume(ctx);
+	}
 out:
 	if (fd_checkpoint > 0)
 		close(fd_checkpoint);

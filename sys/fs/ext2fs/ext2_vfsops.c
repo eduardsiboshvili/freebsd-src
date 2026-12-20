@@ -143,7 +143,7 @@ ext2_mount(struct mount *mp)
 
 	fspec = NULL;
 	error = vfs_getopt(opts, "from", (void **)&fspec, &len);
-	if (!error && fspec[len - 1] != '\0')
+	if (error == 0 && (len == 0 || fspec[len - 1] != '\0'))
 		return (EINVAL);
 
 	/*
@@ -189,6 +189,7 @@ ext2_mount(struct mount *mp)
 			 * If upgrade to read-write by non-root, then verify
 			 * that user has necessary permissions on the device.
 			 */
+			devvp = ump->um_odevvp;
 			vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
 			error = VOP_ACCESS(devvp, VREAD | VWRITE,
 			    td->td_ucred, td);
@@ -268,7 +269,7 @@ ext2_mount(struct mount *mp)
 	if ((mp->mnt_flag & MNT_UPDATE) == 0) {
 		error = ext2_mountfs(devvp, mp);
 	} else {
-		if (devvp != ump->um_devvp) {
+		if (devvp != ump->um_odevvp) {
 			vput(devvp);
 			return (EINVAL);	/* needs translation */
 		} else
@@ -749,7 +750,7 @@ ext2_reload(struct mount *mp, struct thread *td)
 	 */
 	devvp = VFSTOEXT2(mp)->um_devvp;
 	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
-	if (vinvalbuf(devvp, 0, 0, 0) != 0)
+	if (vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0) != 0)
 		panic("ext2_reload: dirty1");
 	VOP_UNLOCK(devvp);
 
@@ -765,7 +766,7 @@ ext2_reload(struct mount *mp, struct thread *td)
 		return (EIO);		/* XXX needs translation */
 	}
 	fs = VFSTOEXT2(mp)->um_e2fs;
-	bcopy(bp->b_data, fs->e2fs, sizeof(struct ext2fs));
+	bcopy(es, fs->e2fs, sizeof(struct ext2fs));
 
 	if ((error = ext2_compute_sb_data(devvp, es, fs)) != 0) {
 		brelse(bp);
@@ -829,13 +830,14 @@ loop:
  * Common code for mount and mountroot.
  */
 static int
-ext2_mountfs(struct vnode *devvp, struct mount *mp)
+ext2_mountfs(struct vnode *odevvp, struct mount *mp)
 {
 	struct ext2mount *ump;
 	struct buf *bp;
 	struct m_ext2fs *fs;
 	struct ext2fs *es;
-	struct cdev *dev = devvp->v_rdev;
+	struct vnode *devvp;
+	struct cdev *dev;
 	struct g_consumer *cp;
 	struct csum *sump;
 	int error;
@@ -850,27 +852,27 @@ ext2_mountfs(struct vnode *devvp, struct mount *mp)
 
 	ronly = vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0);
 	/* XXX: use VOP_ACESS to check FS perms */
-	g_topology_lock();
-	error = g_vfs_open(devvp, &cp, "ext2fs", ronly ? 0 : 1);
-	g_topology_unlock();
-	VOP_UNLOCK(devvp);
-	if (error)
+	error = g_vfs_mount_open(mp, odevvp, "ext2fs", ronly ? 0 : 1,
+	    &devvp, &cp);
+	if (error != 0)
 		return (error);
+	VOP_UNLOCK(devvp);
+	dev = devvp->v_rdev;
 
 	if (PAGE_SIZE != SBLOCKBLKSIZE) {
 		printf("WARNING: Unsupported page size %d\n", PAGE_SIZE);
 		error = EINVAL;
 		goto out;
 	}
-	if (cp->provider->sectorsize > PAGE_SIZE) {
+	if (devvp->v_bufobj.bo_bsize > PAGE_SIZE) {
 		printf("WARNING: Device sectorsize(%d) is more than %d\n",
-		    cp->provider->sectorsize, PAGE_SIZE);
+		    devvp->v_bufobj.bo_bsize, PAGE_SIZE);
 		error = EINVAL;
 		goto out;
 	}
 
-	if (devvp->v_rdev->si_iosize_max != 0)
-		mp->mnt_iosize_max = devvp->v_rdev->si_iosize_max;
+	if (dev->si_iosize_max != 0)
+		mp->mnt_iosize_max = dev->si_iosize_max;
 	if (mp->mnt_iosize_max > maxphys)
 		mp->mnt_iosize_max = maxphys;
 	if ((error = bread(devvp, SBLOCK, SBLOCKBLKSIZE, NOCRED, &bp)) != 0)
@@ -956,6 +958,7 @@ ext2_mountfs(struct vnode *devvp, struct mount *mp)
 	ump->um_mountp = mp;
 	ump->um_dev = dev;
 	ump->um_devvp = devvp;
+	ump->um_odevvp = odevvp;
 	ump->um_bo = &devvp->v_bufobj;
 	ump->um_cp = cp;
 
@@ -979,8 +982,7 @@ ext2_mountfs(struct vnode *devvp, struct mount *mp)
 out:
 	if (bp)
 		brelse(bp);
-	if (cp != NULL)
-		g_vfs_close_unlocked(cp);
+	g_vfs_mount_close(odevvp, cp);
 	if (ump) {
 		mtx_destroy(EXT2_MTX(ump));
 		free(ump->um_e2fs->e2fs_gd, M_EXT2MNT);
@@ -1022,8 +1024,8 @@ ext2_unmount(struct mount *mp, int mntflags)
 		ext2_sbupdate(ump, MNT_WAIT);
 	}
 
-	g_vfs_close_unlocked(ump->um_cp);
-	vrele(ump->um_devvp);
+	g_vfs_mount_close(ump->um_odevvp, ump->um_cp);
+	vrele(ump->um_odevvp);
 	sump = fs->e2fs_clustersum;
 	for (i = 0; i < fs->e2fs_gcount; i++, sump++)
 		free(sump->cs_sum, M_EXT2MNT);
@@ -1235,6 +1237,7 @@ ext2_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 		 * list by vput().
 		 */
 		brelse(bp);
+		vgone(vp);
 		vput(vp);
 		*vpp = NULL;
 		return (error);
@@ -1244,6 +1247,7 @@ ext2_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 	    EXT2_INODE_SIZE(fs) * ino_to_fsbo(fs, ino)), ip);
 	if (error) {
 		brelse(bp);
+		vgone(vp);
 		vput(vp);
 		*vpp = NULL;
 		return (error);
@@ -1273,6 +1277,7 @@ ext2_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 	ext2_print_inode(ip);
 	error = ext4_ext_walk(ip);
 	if (error) {
+		vgone(vp);
 		vput(vp);
 		*vpp = NULL;
 		return (error);
@@ -1284,6 +1289,7 @@ ext2_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 	 * Note that the underlying vnode may have changed.
 	 */
 	if ((error = ext2_vinit(mp, &ext2_fifoops, &vp)) != 0) {
+		vgone(vp);
 		vput(vp);
 		*vpp = NULL;
 		return (error);

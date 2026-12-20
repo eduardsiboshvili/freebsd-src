@@ -352,7 +352,7 @@ ffs_mount(struct mount *mp)
 	struct thread *td;
 	struct ufsmount *ump = NULL;
 	struct fs *fs;
-	int error, flags;
+	int error, flags, old_fs_clean;
 	int error1 __diagused;
 	uint64_t mntorflags, saved_mnt_flag;
 	accmode_t accmode;
@@ -508,9 +508,11 @@ ffs_mount(struct mount *mp)
 			 */
 			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
 				return (error);
-			error = vfs_write_suspend_umnt(mp);
-			if (error != 0)
+			error = vfs_write_suspend_umnt(mp, 0);
+			if (error != 0) {
+				vn_finished_write(mp);
 				return (error);
+			}
 
 			fs->fs_ronly = 1;
 			if (MOUNTEDSOFTDEP(mp)) {
@@ -644,11 +646,18 @@ ffs_mount(struct mount *mp)
 			g_topology_unlock();
 			if (error)
 				return (error);
-			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
+			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0) {
+on_err:
+				g_topology_lock();
+				g_access(ump->um_cp, 0, -1, -1);
+				g_topology_unlock();
 				return (error);
-			error = vfs_write_suspend_umnt(mp);
-			if (error != 0)
-				return (error);
+			}
+			error = vfs_write_suspend_umnt(mp, 0);
+			if (error != 0) {
+				vn_finished_write(mp);
+				goto on_err;
+			}
 			fs->fs_ronly = 0;
 			MNT_ILOCK(mp);
 			saved_mnt_flag = MNT_RDONLY;
@@ -666,18 +675,27 @@ ffs_mount(struct mount *mp)
 				mp->mnt_flag |= saved_mnt_flag;
 				MNT_IUNLOCK(mp);
 				vfs_write_resume(mp, 0);
-				return (error);
+				goto on_err;
 			}
+			old_fs_clean = fs->fs_clean;
 			fs->fs_clean = 0;
 			if ((error = ffs_sbupdate(ump, MNT_WAIT, 0)) != 0) {
 				fs->fs_ronly = 1;
-				if ((fs->fs_flags & FS_DOSOFTDEP) != 0)
+				if (MOUNTEDSOFTDEP(mp)) {
+					softdep_cancel_sbupdate(ump);
 					softdep_unmount(mp);
+				}
 				MNT_ILOCK(mp);
 				mp->mnt_flag |= saved_mnt_flag;
 				MNT_IUNLOCK(mp);
 				vfs_write_resume(mp, 0);
-				return (error);
+				devvp = ump->um_devvp;
+				vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
+				/* Invalidate dirty sb and summary blocks. */
+				vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0);
+				VOP_UNLOCK(devvp);
+				fs->fs_clean = old_fs_clean;
+				goto on_err;
 			}
 			if (fs->fs_snapinum[0] != 0)
 				ffs_snapshot_mount(mp);
@@ -789,7 +807,7 @@ ffs_reload(struct mount *mp, int flags)
 	 */
 	devvp = VFSTOUFS(mp)->um_devvp;
 	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
-	if (vinvalbuf(devvp, 0, 0, 0) != 0)
+	if (vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0) != 0)
 		panic("ffs_reload: dirty1");
 	VOP_UNLOCK(devvp);
 
@@ -895,38 +913,24 @@ ffs_mountfs(struct vnode *odevvp, struct mount *mp, struct thread *td)
 	cred = td ? td->td_ucred : NOCRED;
 	ronly = (mp->mnt_flag & MNT_RDONLY) != 0;
 
-	devvp = mntfs_allocvp(mp, odevvp);
+	error = g_vfs_mount_open(mp, odevvp, "ffs", ronly ? 0 : 1,
+	    &devvp, &cp);
+	if (error != 0)
+		return (error);
 	KASSERT(devvp->v_type == VCHR, ("reclaimed devvp"));
 	dev = devvp->v_rdev;
 	KASSERT(dev->si_snapdata == NULL, ("non-NULL snapshot data"));
-	if (atomic_cmpset_acq_ptr((uintptr_t *)&dev->si_mountpt, 0,
-	    (uintptr_t)mp) == 0) {
-		mntfs_freevp(devvp);
-		return (EBUSY);
-	}
-	g_topology_lock();
-	error = g_vfs_open(devvp, &cp, "ffs", ronly ? 0 : 1);
-	g_topology_unlock();
-	if (error != 0) {
-		atomic_store_rel_ptr((uintptr_t *)&dev->si_mountpt, 0);
-		mntfs_freevp(devvp);
-		return (error);
-	}
-	dev_ref(dev);
 	devvp->v_bufobj.bo_ops = &ffs_ops;
-	BO_LOCK(&odevvp->v_bufobj);
-	odevvp->v_bufobj.bo_flag |= BO_NOBUFS;
-	BO_UNLOCK(&odevvp->v_bufobj);
 	VOP_UNLOCK(devvp);
 	if (dev->si_iosize_max != 0)
 		mp->mnt_iosize_max = dev->si_iosize_max;
 	if (mp->mnt_iosize_max > maxphys)
 		mp->mnt_iosize_max = maxphys;
-	if ((SBLOCKSIZE % cp->provider->sectorsize) != 0) {
+	if ((SBLOCKSIZE % devvp->v_bufobj.bo_bsize) != 0) {
 		error = EINVAL;
 		vfs_mount_error(mp,
 		    "Invalid sectorsize %d for superblock size %d",
-		    cp->provider->sectorsize, SBLOCKSIZE);
+		    devvp->v_bufobj.bo_bsize, SBLOCKSIZE);
 		goto out;
 	}
 	/* fetch the superblock and summary information */
@@ -1204,9 +1208,7 @@ out:
 		free(fs->fs_si, M_UFSMNT);
 		free(fs, M_UFSMNT);
 	}
-	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
-	if (cp != NULL)
-		g_vfs_close_unlocked(cp);
+	g_vfs_mount_close(odevvp, cp);
 	if (ump != NULL) {
 		mtx_destroy(UFS_MTX(ump));
 		if (mp->mnt_gjprovider != NULL) {
@@ -1217,13 +1219,6 @@ out:
 		free(ump, M_UFSMNT);
 		mp->mnt_data = NULL;
 	}
-	BO_LOCK(&odevvp->v_bufobj);
-	odevvp->v_bufobj.bo_flag &= ~BO_NOBUFS;
-	BO_UNLOCK(&odevvp->v_bufobj);
-	atomic_store_rel_ptr((uintptr_t *)&dev->si_mountpt, 0);
-	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
-	mntfs_freevp(devvp);
-	dev_rel(dev);
 	return (error);
 }
 
@@ -1280,7 +1275,7 @@ ffs_unmount(struct mount *mp, int mntflags)
 	}
 #endif
 	if (susp) {
-		error = vfs_write_suspend_umnt(mp);
+		error = vfs_write_suspend_umnt(mp, 0);
 		if (error != 0)
 			goto fail1;
 	}
@@ -1320,18 +1315,8 @@ ffs_unmount(struct mount *mp, int mntflags)
 		taskqueue_free(ump->um_trim_tq);
 		free (ump->um_trimhash, M_TRIM);
 	}
-	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
-	vn_lock(ump->um_devvp, LK_EXCLUSIVE | LK_RETRY);
-	g_topology_lock();
-	g_vfs_close(ump->um_cp);
-	g_topology_unlock();
-	BO_LOCK(&ump->um_odevvp->v_bufobj);
-	ump->um_odevvp->v_bufobj.bo_flag &= ~BO_NOBUFS;
-	BO_UNLOCK(&ump->um_odevvp->v_bufobj);
-	atomic_store_rel_ptr((uintptr_t *)&ump->um_dev->si_mountpt, 0);
-	mntfs_freevp(ump->um_devvp);
+	g_vfs_mount_close(ump->um_odevvp, ump->um_cp);
 	vrele(ump->um_odevvp);
-	dev_rel(ump->um_dev);
 	mtx_destroy(UFS_MTX(ump));
 	if (mp->mnt_gjprovider != NULL) {
 		free(mp->mnt_gjprovider, M_UFSMNT);
@@ -1622,6 +1607,9 @@ loop:
 		 * for a quick test.  Since there might be hundreds of
 		 * thousands of vnodes, we cannot afford even a subroutine
 		 * call unless there's a good chance that we have work to do.
+		 * With MNT_WAIT, writes in flight are work too:
+		 * ffs_syncvnode() waits for them, e.g. for the writes
+		 * started by the MNT_NOWAIT pass of vfs_write_suspend().
 		 */
 		if (vp->v_type == VNON) {
 			VI_UNLOCK(vp);
@@ -1630,7 +1618,8 @@ loop:
 		ip = VTOI(vp);
 		if ((ip->i_flag &
 		    (IN_ACCESS | IN_CHANGE | IN_MODIFIED | IN_UPDATE)) == 0 &&
-		    vp->v_bufobj.bo_dirty.bv_cnt == 0) {
+		    vp->v_bufobj.bo_dirty.bv_cnt == 0 &&
+		    (waitfor != MNT_WAIT || vp->v_bufobj.bo_numoutput == 0)) {
 			VI_UNLOCK(vp);
 			continue;
 		}

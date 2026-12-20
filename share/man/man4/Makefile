@@ -187,11 +187,11 @@ MAN=	aac.4 \
 	fwcam.4 \
 	fwdv.4 \
 	fwisound.4 \
+	${_ftcam.4} \
 	${_ftgpio.4} \
 	${_ftwd.4} \
 	full.4 \
 	fusefs.4 \
-	fwe.4 \
 	fwip.4 \
 	fwohci.4 \
 	fxp.4 \
@@ -269,6 +269,7 @@ MAN=	aac.4 \
 	${_imcsmb.4} \
 	inet.4 \
 	inet6.4 \
+	${_intel_cpu_cstate.4} \
 	intel_pmc.4 \
 	intpm.4 \
 	intro.4 \
@@ -568,6 +569,7 @@ MAN=	aac.4 \
 	smbus.4 \
 	smp.4 \
 	smsc.4 \
+	snd_acp.4 \
 	snd_als4000.4 \
 	snd_atiixp.4 \
 	snd_cmi.4 \
@@ -751,7 +753,6 @@ MLINKS+=fd.4 stderr.4 \
 MLINKS+=ffs.4 ufs.4
 MLINKS+=fdt.4 FDT.4
 MLINKS+=firewire.4 ieee1394.4
-MLINKS+=fwe.4 if_fwe.4
 MLINKS+=fwip.4 if_fwip.4
 MLINKS+=fxp.4 if_fxp.4
 MLINKS+=gem.4 if_gem.4
@@ -956,6 +957,8 @@ _xnb.4=		xnb.4
 
 .if ${MACHINE_CPUARCH} == "amd64"
 _acpi_apple.4=	acpi_apple.4
+_ftcam.4=	ftcam.4
+_intel_cpu_cstate.4=	intel_cpu_cstate.4
 _ioat.4=	ioat.4
 _iwx.4=		iwx.4
 _nvdimm.4=	nvdimm.4

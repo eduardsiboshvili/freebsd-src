@@ -1760,7 +1760,6 @@ dev/firewire/fwisound_pcm.c	optional fwisound sound
 dev/firewire/fwmem.c		optional firewire
 dev/firewire/fwohci.c		optional firewire
 dev/firewire/fwohci_pci.c	optional firewire pci
-dev/firewire/if_fwe.c		optional fwe
 dev/firewire/if_fwip.c		optional fwip
 dev/firewire/sbp.c		optional sbp
 dev/firewire/sbp_targ.c		optional sbp_targ
@@ -1808,7 +1807,7 @@ dev/gpio/gpio_if.m		optional gpio
 dev/gpio/gpiobus_if.m		optional gpio
 dev/gpio/gpiopps.c		optional gpiopps fdt
 dev/gpio/ofw_gpiobus.c		optional fdt gpio
-dev/hid/appleir.c		optional appleir
+dev/hid/appleir.c		optional appleir ir
 dev/hid/bcm5974.c		optional bcm5974
 dev/hid/hconf.c			optional hconf
 dev/hid/hcons.c			optional hcons
@@ -1966,6 +1965,9 @@ ipw_monitor.fw			optional ipwmonitorfw | ipwfw		\
 	compile-with	"${NORMAL_FW}"					\
 	no-obj no-implicit-rule						\
 	clean		"ipw_monitor.fw"
+dev/ir/ir.c			optional ir evdev
+dev/ir/ir_decode.c		optional ir
+dev/ir/ir_keymap.c		optional ir
 dev/iscsi/icl.c			optional iscsi
 dev/iscsi/icl_conn_if.m		optional cfiscsi | iscsi
 dev/iscsi/icl_soft.c		optional iscsi
@@ -3030,9 +3032,15 @@ dev/rtwn/rtl8723b/r23b_led.c	optional rtwn
 dev/rtwn/rtl8723b/r23b_rf.c	optional rtwn
 dev/rtwn/rtl8723b/r23b_rom.c	optional rtwn
 dev/rtwn/rtl8723b/r23b_rx.c	optional rtwn
+dev/rtwn/rtl8723b/pci/r23be_attach.c	optional rtwn_pci pci
+dev/rtwn/rtl8723b/pci/r23be_init.c	optional rtwn_pci pci
+dev/rtwn/rtl8723b/pci/r23be_rom.c	optional rtwn_pci pci
+dev/rtwn/rtl8723b/pci/r23be_rx.c	optional rtwn_pci pci
+dev/rtwn/rtl8723b/pci/r23be_tx.c	optional rtwn_pci pci
 dev/rtwn/rtl8723b/usb/r23bu_attach.c	optional rtwn_usb
 dev/rtwn/rtl8723b/usb/r23bu_init.c	optional rtwn_usb
 dev/rtwn/rtl8723b/usb/r23bu_rom.c	optional rtwn_usb
+
 # RTL8812A
 dev/rtwn/rtl8812a/r12a_beacon.c	optional rtwn
 dev/rtwn/rtl8812a/r12a_calib.c	optional rtwn
@@ -3219,6 +3227,8 @@ dev/smc/if_smc_acpi.c		optional smc acpi
 dev/smc/if_smc_fdt.c		optional smc fdt
 dev/snp/snp.c			optional snp
 dev/sound/i2c/cs35l54.c		optional snd_cs35l54 acpi efirt gpio iicbus snd_hda
+dev/sound/pci/acp/acp-pdm.c	optional snd_acp acpi pci
+dev/sound/pci/acp/acp.c		optional snd_acp acpi pci
 dev/sound/pci/als4000.c		optional snd_als4000 pci
 dev/sound/pci/atiixp.c		optional snd_atiixp pci
 dev/sound/pci/cmi.c		optional snd_cmi pci

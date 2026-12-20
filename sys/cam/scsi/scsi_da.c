@@ -2504,10 +2504,16 @@ dadeletemaxsysctl(SYSCTL_HANDLER_ARGS)
 	if ((error != 0) || (req->newptr == NULL))
 		return (error);
 
-	/* only accept values smaller than the calculated value */
-	if (value > dadeletemaxsize(softc, softc->delete_method)) {
+	/*
+	 * Only whole sectors, up to the calculated value.  0 would make
+	 * g_disk_start() split forever, and a piece shorter than a sector
+	 * would go out as a WRITE SAME of 0 blocks, which means "to the end
+	 * of the medium".
+	 */
+	if (value == 0 ||
+	    value > dadeletemaxsize(softc, softc->delete_method) ||
+	    value % softc->params.secsize != 0)
 		return (EINVAL);
-	}
 	softc->disk->d_delmaxsize = value;
 
 	return (0);
@@ -3037,13 +3043,7 @@ daregister(struct cam_periph *periph, void *arg)
 	snprintf(softc->disk->d_attachment, sizeof(softc->disk->d_attachment),
 	    "%s%d", cpi.dev_name, cpi.unit_number);
 
-	if (cam_iosched_init(&softc->cam_iosched, periph, softc->disk,
-	    daschedule) != 0) {
-		printf(
-	"daregister: Unable to probe new device. Unable to allocate iosched memory\n");
-		free(softc, M_DEVBUF);
-		return(CAM_REQ_CMP_ERR);
-	}
+	cam_iosched_init(&softc->cam_iosched, periph, softc->disk, daschedule);
 
 	/*
 	 * Add async callbacks for events of interest.

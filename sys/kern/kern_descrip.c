@@ -1373,6 +1373,8 @@ fsetown(pid_t pgid, struct sigio **sigiop)
 	if (ret == 0)
 		*sigiop = sigio;
 	SIGIO_UNLOCK();
+	if (ret != 0)
+		sigiofree(sigio);
 	if (osigio != NULL)
 		sigiofree(osigio);
 	return (ret);
@@ -4582,6 +4584,21 @@ pwd_set_rootvnode(void)
 	pwd_set(pdp, newpwd);
 	PWDDESC_XUNLOCK(pdp);
 	pwd_drop(oldpwd);
+}
+
+bool
+pwd_check_rootvnode_set(void)
+{
+	struct pwd *pwd;
+	bool ret;
+
+	if (rootvnode == NULL)
+		return (false);
+
+	pwd = pwd_hold(curthread);
+	ret = pwd->pwd_rdir != NULL;
+	pwd_drop(pwd);
+	return (ret);
 }
 
 /*
